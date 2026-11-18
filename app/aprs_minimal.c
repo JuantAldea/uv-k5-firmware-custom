@@ -716,7 +716,10 @@ static void APRS_EmitMonitor(void)
 static void APRS_EmitRaw(const uint8_t *frame, uint16_t len)
 {
 #ifdef ENABLE_UART
-    static const char hex[16] = "0123456789ABCDEF";
+    // Size inferred (17, with the NUL) rather than hardcoded [16]: the array
+    // is only ever indexed, never treated as a C string, but newer GCC flags
+    // a fixed [16] here anyway (the NUL would be silently dropped).
+    static const char hex[] = "0123456789ABCDEF";
     char buf[160];
     uint16_t n = (len > 2u) ? (uint16_t)(len - 2u) : 0u;  // drop the 2-byte FCS
     if (n > 78u)
