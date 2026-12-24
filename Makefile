@@ -42,6 +42,12 @@ ENABLE_BYP_RAW_DEMODULATORS     ?= 0
 ENABLE_BLMIN_TMP_OFF            ?= 0
 ENABLE_SCAN_RANGES              ?= 1
 ENABLE_APRS                     ?= 1
+# Receive, decode and display other stations' APRS packets, and acknowledge numbered
+# messages to us. 3.5 KB. Sending works without it.
+ENABLE_APRS_RX                  ?= 1
+# Write and send a free-text APRS message ("MsgTo"/"Msg"/"Send" in the menu), and
+# show the last one received again ("RdMsg"). 0.8 KB.
+ENABLE_APRS_MSG                 ?= 1
 # Fill-in digipeater. OFF for shipped images on purpose: this radio transmits
 # FFSK 1200/1800, not Bell 202, so repeats are decodable by software modems but
 # not by hardware TNCs — fine for a closed group, not for public infrastructure.
@@ -437,6 +443,12 @@ ifeq ($(ENABLE_AM_FIX),1)
 endif
 ifeq ($(ENABLE_APRS),1)
 	CFLAGS  += -DENABLE_APRS
+endif
+ifeq ($(ENABLE_APRS_RX),1)
+	CFLAGS  += -DENABLE_APRS_RX
+endif
+ifeq ($(ENABLE_APRS_MSG),1)
+	CFLAGS  += -DENABLE_APRS_MSG
 endif
 ifeq ($(ENABLE_APRS_DIGI),1)
 	CFLAGS  += -DENABLE_APRS_DIGI

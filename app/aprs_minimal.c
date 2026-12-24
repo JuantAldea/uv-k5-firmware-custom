@@ -229,19 +229,29 @@ static void APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
     FUNCTION_Select(FUNCTION_FOREGROUND);
 }
 
-// Message compose fields (edited via the menu, RAM only)
+// Message compose fields (edited via the menu, RAM only). gAPRS_MsgTo and
+// gAPRS_MsgDirty are shared with RX's ack handling below (it sets the reply
+// target for a later Send), so they exist whenever either side needs them.
+#if defined(ENABLE_APRS_MSG) || defined(ENABLE_APRS_RX)
 char gAPRS_MsgTo[10];
+bool gAPRS_MsgDirty;        // set when MsgTo/Msg changes; gates the {nn bump
+#endif
+#ifdef ENABLE_APRS_MSG
 char gAPRS_MsgText[31];
+#endif
 
 // Message line numbers: outgoing "{nn" counter, plus the pending acknowledgement
 // for the last numbered message addressed to us (sent from APRS_Task).
 #define APRS_MSG_MAX     34u   // 30 chars of text + "{nn" / "ack" + line number
 #define APRS_ACK_SEQ_MAX  5u   // spec allows up to 5 characters
+#ifdef ENABLE_APRS_MSG
 static uint8_t gAPRS_MsgSeq;
-bool gAPRS_MsgDirty;        // set when MsgTo/Msg changes; gates the {nn bump
+#endif
+#ifdef ENABLE_APRS_RX
 static char    gAPRS_AckTo[10];
 static char    gAPRS_AckSeq[APRS_ACK_SEQ_MAX + 1];
 static bool    gAPRS_AckPending;
+#endif
 
 // The radio must not transmit until the operator has set a real callsign.
 // Empty or the "N0CALL" placeholder counts as unconfigured.
@@ -359,19 +369,25 @@ bool    gAPRS_RxSticky;             // direct message: stays until dismissed
 
 // The last text message addressed to us, kept so the menu can call it back up
 // after the overlay box has timed out or been dismissed. RAM only - it does not
-// survive a power cycle, which is what keeps it cheap enough to fit.
+// survive a power cycle, which is what keeps it cheap enough to fit. Written
+// by RX below, read by RecallMessage under MSG - needed by either.
+#if defined(ENABLE_APRS_MSG) || defined(ENABLE_APRS_RX)
 static char gAPRS_MsgLast[sizeof(gAPRS_RxDisplay)];
+#endif
 
 static bool     gRxArmed;
 static bool     gRxCapturing;
+#ifdef ENABLE_APRS_RX
 static uint8_t  gRxStuckTicks;
 static uint16_t gRxCount;
 static uint8_t  gRxFrame[80];
+#endif
 
 #define APRS_RX_IRQ_MASK (BK4819_REG_02_FSK_RX_FINISHED | \
                           BK4819_REG_02_FSK_FIFO_ALMOST_FULL | \
                           BK4819_REG_02_FSK_RX_SYNC)
 
+#ifdef ENABLE_APRS_RX
 static void APRS_RxArm(void)
 {
     BK4819_WriteRegister(BK4819_REG_70, (1u << 15) | (1u << 7) | (96u << 0));
@@ -411,6 +427,7 @@ static void APRS_RxDrainFifo(uint8_t words)
         if (gRxCount < HDLC_BUF_SIZE) gHdlcBuf[gRxCount++] = (uint8_t)(w >> 8);
     }
 }
+#endif // ENABLE_APRS_RX
 
 // Expire the RX packet display / message overlay. When a message times out we
 // also drop the sticky flag so UI_DisplayMain redraws VFO B. Called from both
@@ -426,6 +443,7 @@ static void APRS_ExpireDisplay(void)
     }
 }
 
+#ifdef ENABLE_APRS_MSG
 // Menu "RdMsg": re-pop the stored message in the same overlay box a fresh one
 // uses. Deliberately not part of the decode path, so recalling a message never
 // re-acknowledges it and never touches the reply target.
@@ -436,6 +454,7 @@ void APRS_RecallMessage(void)
     gAPRS_RxDisplayTimer = 60;     // 30 s
     gUpdateDisplay       = true;
 }
+#endif
 
 // EXIT on the main screen clears a sticky message; returns true if consumed
 bool APRS_DismissMessage(void)
@@ -465,6 +484,7 @@ void APRS_StopListening(void)
 // Mic-E and compressed decoding follow the APRS 1.01 spec, cross-checked
 // against F4JTV/aprs_decoder.
 
+#ifdef ENABLE_APRS_RX
 static uint8_t MIN100_TO_MICRO(uint32_t deg, uint32_t min100, int32_t *out)
 {
     // deg + (min100 / 100) minutes -> micro-degrees. 1' = 1000000/60 udeg.
@@ -587,6 +607,10 @@ static uint8_t APRS_ParseCompressed(const uint8_t *p, uint16_t len, int32_t *lat
     return 1;
 }
 
+#endif // ENABLE_APRS_RX
+
+// Shared by the always-on "Loc" menu display (APRS_FormatLatLon) and, when
+// RX is enabled, the received-packet position display.
 static char *APRS_FmtCoord(char *p, int32_t micro, char pos, char neg)
 {
     char hemi = pos;
@@ -608,6 +632,7 @@ static char *APRS_FmtCoord(char *p, int32_t micro, char pos, char neg)
     return p;
 }
 
+#ifdef ENABLE_APRS_RX
 // ---- Great-circle-ish distance from my saved location (integer only) --------
 // Equirectangular approximation: good to well under 1% at handheld/VHF ranges,
 // and it needs no floating point. Coordinates are micro-degrees.
@@ -697,9 +722,11 @@ static char *APRS_FmtDistance(char *p, uint32_t metres)
     *p++ = 'm';
     return p;
 }
+#endif // ENABLE_APRS_RX
 
 // Push a decoded packet out the UART as a plain "APRS:<text>\r\n" line so a PC
 // can monitor traffic (see utils/aprs_pc.py). No-op if UART is disabled.
+#ifdef ENABLE_APRS_RX
 static void APRS_EmitMonitor(void)
 {
 #ifdef ENABLE_UART
@@ -735,6 +762,8 @@ static void APRS_EmitRaw(const uint8_t *frame, uint16_t len)
 #endif
 }
 
+#endif // ENABLE_APRS_RX
+
 // "41.15N\n27.84E" for the Loc menu display (two lines)
 void APRS_FormatLatLon(char *out)
 {
@@ -744,6 +773,7 @@ void APRS_FormatLatLon(char *out)
     *p = 0;
 }
 
+#ifdef ENABLE_APRS_RX
 static void APRS_ShowFrame(const uint8_t *frame, uint16_t len)
 {
     APRS_EmitRaw(frame, len);  // full raw frame to UART for PC/web decode
@@ -1049,9 +1079,11 @@ static bool APRS_DecodeCapture(void)
     }
     return false;
 }
+#endif // ENABLE_APRS_RX
 
 void APRS_HandleRxInterrupts(uint16_t interrupt_bits)
 {
+#ifdef ENABLE_APRS_RX
     if (!gRxArmed)
         return;
 
@@ -1071,6 +1103,9 @@ void APRS_HandleRxInterrupts(uint16_t interrupt_bits)
         APRS_DecodeCapture();
         APRS_RxArm();  // clear FIFO and wait for the next packet
     }
+#else
+    (void)interrupt_bits;
+#endif
 }
 
 // Convert callsign to AX.25 address format
@@ -1296,7 +1331,8 @@ void APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg)
 
 // ":ADDRESSEE:text" - addressee is always padded to exactly 9 characters, as
 // every decoder (and the APRS spec) requires. Shared by the menu "Send" item
-// and the automatic acknowledgement.
+// and the automatic acknowledgement, so it's needed whenever either exists.
+#if defined(ENABLE_APRS_MSG) || defined(ENABLE_APRS_RX)
 static void APRS_TxMessage(const char *to, const char *text)
 {
     uint8_t frame[7 * 4 + 2 + 1 + 9 + 1 + APRS_MSG_MAX + 2];
@@ -1315,7 +1351,9 @@ static void APRS_TxMessage(const char *to, const char *text)
         frame[idx++] = (uint8_t)text[i];
     APRS_TxFrame(frame, idx);
 }
+#endif // ENABLE_APRS_MSG || ENABLE_APRS_RX
 
+#ifdef ENABLE_APRS_MSG
 // Send the composed text message to gAPRS_MsgTo (menu "Send" item).
 // A "{nn" line number is appended so the receiving station acknowledges it -
 // Kenwood and most software only ack numbered messages, and that ack is our
@@ -1349,7 +1387,9 @@ void APRS_SendMessage(void)
 
     gAPRSState = APRS_STATE_WAITING;
 }
+#endif // ENABLE_APRS_MSG
 
+#ifdef ENABLE_APRS_RX
 // Acknowledge a received numbered message: ":SENDER   :ackNN"
 static void APRS_SendAck(void)
 {
@@ -1365,6 +1405,7 @@ static void APRS_SendAck(void)
     APRS_TxMessage(gAPRS_AckTo, text);
     gAPRSState = APRS_STATE_WAITING;
 }
+#endif // ENABLE_APRS_RX
 
 // Main APRS task (called from the 500ms app loop while APRS is ON)
 void APRS_Task(void)
@@ -1392,6 +1433,7 @@ void APRS_Task(void)
             return;
         }
 #endif
+#ifdef ENABLE_APRS_RX
         // Acknowledge a numbered message addressed to us (queued by the decoder).
         if (gAPRS_AckPending) {
             gAPRS_AckPending = false;
@@ -1400,12 +1442,14 @@ void APRS_Task(void)
                 return;
             }
         }
+#endif
         // Automatic position beacon at the configured interval (keep-alive).
         if (gBeaconCountdown_500ms > 0 && --gBeaconCountdown_500ms == 0) {
             gBeaconCountdown_500ms = (uint16_t)gEeprom.APRS_INTERVAL * 120u;
             APRS_TransmitNow();  // -> WAITING; RX re-arms after the cooldown
             return;
         }
+#ifdef ENABLE_APRS_RX
         if (!gRxArmed) {
             APRS_RxArm();
         } else if (gRxCapturing && ++gRxStuckTicks > 2) {
@@ -1413,6 +1457,7 @@ void APRS_Task(void)
             APRS_DecodeCapture();
             APRS_RxArm();
         }
+#endif
     }
 
     if (gRxArmed) {
