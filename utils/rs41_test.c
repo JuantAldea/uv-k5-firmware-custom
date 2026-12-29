@@ -10,6 +10,7 @@
 //
 // Build/run:
 //   cc -Wall -o /tmp/rs41_test utils/rs41_test.c app/rs41.c -lm && /tmp/rs41_test
+// and again with -DENABLE_RS41_REPAIR
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -144,6 +145,38 @@ static void build_test_frame(uint8_t onair[RS41_FRAME_LEN],
         onair[i] = plain[i] ^ rs41_xor_mask[i % RS41_XOR_MASK_LEN];
 }
 
+// The two Reed-Solomon codewords' check bytes, worked out apart from the decoder's
+// code: the remainder of the data by the polynomial with the roots 2^0 to 2^23.
+static uint8_t gmul(uint8_t a, uint8_t b)
+{
+    int r = 0;
+    for (int i = 7; i >= 0; i--) {
+        r <<= 1;
+        if (r & 0x100) r ^= 0x11D;
+        if (b >> i & 1) r ^= a;
+    }
+    return r;
+}
+
+static void add_check_bytes(uint8_t onair[RS41_FRAME_LEN])
+{
+    uint8_t gen[25] = {1}, root = 1;
+    for (int k = 0; k < 24; k++, root = gmul(root, 2))
+        for (int i = k + 1; i >= 0; i--)
+            gen[i] = (i ? gen[i - 1] : 0) ^ gmul(gen[i], root);
+    for (int c = 0; c < 2; c++) {
+        uint8_t rem[24] = {0};
+        for (int i = 131; i >= 0; i--) {
+            const int pos = 56 + 2 * i + c;
+            const uint8_t top = rem[23] ^ onair[pos] ^ rs41_xor_mask[pos & 63];
+            for (int k = 23; k >= 0; k--)
+                rem[k] = (k ? rem[k - 1] : 0) ^ gmul(top, gen[k]);
+        }
+        for (int k = 0; k < 24; k++)
+            onair[8 + 24 * c + k] = rem[k] ^ rs41_xor_mask[(8 + 24 * c + k) & 63];
+    }
+}
+
 #define CAPTURE_BYTES 360
 #define BROKEN_STATUS 1
 #define BROKEN_HEADER 2
@@ -274,6 +307,56 @@ static void test_owner(void)
           "B, whole: B with B's position");
 }
 
+// Wrong bits, as from a weak signal, and dropped ones. With the repair most must
+// come through; without it, only see that nothing is wrong.
+static void test_repair(void)
+{
+    static const struct { int wrong_bits, drops, at_least; } T[] = {{0, 0, 400}, {5, 0, 395}, {12, 0, 380}, {0, 1, 300}, {0, 3, 200}, {60, 0, 0}};
+    for (unsigned k = 0; k < sizeof(T) / sizeof(T[0]); k++) {
+        int whole = 0, wrong = 0;
+        for (int t = 0; t < 400; t++) {
+            uint8_t onair[RS41_FRAME_LEN];
+            build_test_frame(onair, "TEST0001", t + 1, 33, 45.0, -93.0, 10000.0, 0, 0, 0, 9, 2300, 0);
+            add_check_bytes(onair);
+            for (int i = 0; i < T[k].wrong_bits; i++)
+                onair[8 + rand() % 312] ^= 1 << (rand() >> 7) % 8;
+            RS41_Decoder_t dec;
+            RS41_Init(&dec);
+            decode(&dec, onair, rand() % 300, T[k].drops, t & 1, 0);
+            const RS41_Data_t *d = &dec.data;
+            whole += d->valid && d->has_pos;
+            wrong += d->valid && (strcmp(d->sonde_id, "TEST0001") != 0 || d->frame_nr != t + 1);
+            wrong += d->has_pos && (abs(d->lat_1e6 - 45000000) > 150 || abs(d->lon_1e6 + 93000000) > 150);
+        }
+#ifndef ENABLE_RS41_REPAIR
+        const int at_least = 0;
+#else
+        const int at_least = T[k].at_least;
+#endif
+        CHECK(wrong == 0 && whole >= at_least, "%2d bits wrong, %d dropped: ID and position %d of 400, wrong %d",
+              T[k].wrong_bits, T[k].drops, whole, wrong);
+    }
+
+    // Two frames run together: half of one, half of the other
+    int mixed = 0;
+    for (int t = 0; t < 600; t++) {
+        uint8_t a[RS41_FRAME_LEN], b[RS41_FRAME_LEN];
+        build_test_frame(a, "SONDE00A", 1, 33, 45.0, -93.0, 10000.0, 0, 0, 0, 9, 2300, 0);
+        build_test_frame(b, "SONDE00B", 2, 33, 46.0, -92.0, 20000.0, 0, 0, 0, 9, 2300, 0);
+        add_check_bytes(a);
+        add_check_bytes(b);
+        const int at = 0x65 + rand() % (0x112 - 0x65);
+        memcpy(a + at, b + at, RS41_FRAME_LEN - at);
+        a[0x40] ^= 1;            // no ID: the repair has to try
+        RS41_Decoder_t dec;
+        RS41_Init(&dec);
+        decode(&dec, a, 100, 0, false, 0);
+        const RS41_Data_t *d = &dec.data;
+        mixed += d->valid && d->has_pos && (strcmp(d->sonde_id, "SONDE00A") == 0) != (abs(d->lat_1e6 - 45000000) < 150);
+    }
+    CHECK(mixed == 0, "halves of two sondes: never one's ID with the other's position (got %d)", mixed);
+}
+
 int main(void)
 {
     const char *sonde_id = "TEST0001";
@@ -330,6 +413,9 @@ int main(void)
 
     printf("\n--- dropped bits, noise ---\n");
     test_drops();
+
+    printf("\n--- repair ---\n");
+    test_repair();
 
     printf("\n--- whose position ---\n");
     test_owner();

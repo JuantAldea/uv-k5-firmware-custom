@@ -18,7 +18,7 @@
 // RS41 frame constants
 #define RS41_FRAME_LEN       320   // standard frame length
 #define RS41_HEADER_LEN      8     // sync header bytes (after XOR descramble)
-#define RS41_ECC_LEN         48    // Reed-Solomon ECC bytes (skipped)
+#define RS41_ECC_LEN         48    // Reed-Solomon ECC bytes (for ENABLE_RS41_REPAIR)
 #define RS41_XOR_MASK_LEN    64    // LFSR XOR mask length
 #define RS41_PREAMBLE_BITS   320   // preamble 0101... bits
 #define RS41_SYNC_BITS       64    // header sync = 8 bytes
@@ -28,12 +28,16 @@
 #define RS41_BLK_MEAS        0x7A  // PTU measurements
 #define RS41_BLK_GPS_INFO    0x7C  // GPS week + TOW
 #define RS41_BLK_GPS_POS     0x7B  // ECEF position + velocity
+#define RS41_BLK_GPS_RAW     0x7D  // raw satellite data, not read
+#define RS41_BLK_EMPTY       0x76  // zeros
 
 // CRC bitmask for validation
 #define RS41_CRC_STATUS      (1 << 0)
 #define RS41_CRC_PTU         (1 << 1)
 #define RS41_CRC_GPS1        (1 << 2)
 #define RS41_CRC_GPS3        (1 << 3)
+#define RS41_CRC_GPS2        (1 << 4)
+#define RS41_CRC_EMPTY       (1 << 5)
 
 // Decoded telemetry data — minimal struct (~60 bytes without frame buffer)
 typedef struct {
@@ -72,6 +76,10 @@ typedef struct {
     RS41_Data_t data;
     uint32_t    frames_received;         // with any good block
     uint32_t    frames_crc_ok;           // with a good STATUS block: the ID
+#ifdef ENABLE_RS41_REPAIR
+    uint16_t    frames_repaired;         // made whole with the check bytes
+    uint8_t     repair_tries;            // what that took for the last frame; 0 if it wasn't
+#endif
 } RS41_Decoder_t;
 
 void RS41_Init(RS41_Decoder_t *dec);
@@ -80,6 +88,8 @@ void RS41_Init(RS41_Decoder_t *dec);
 // byte), in either polarity: a frame, whole or not. True if dec->data has
 // something new; its crc_ok says what. A position whose ID was lost is only
 // taken when it is close to the last one of the sonde already known.
+// With ENABLE_RS41_REPAIR, if a block is damaged but another or the header isn't,
+// it tries to get the whole frame with the check bytes.
 bool RS41_Decode(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count);
 
 #ifdef ENABLE_RS41_MODEM_TEST

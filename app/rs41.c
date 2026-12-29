@@ -34,17 +34,41 @@ static const uint8_t rs41_xor_mask[RS41_XOR_MASK_LEN] = {
 static const uint64_t rs41_header_64 = 0x086D53884469481FULL;
 #endif
 
-// The blocks read, and where they are in a frame. The position matters for the
-// whitening. (Header 0x00, check bytes 0x08, frame type 0x38, blocks from 0x39.)
+// The blocks looked for, and where they are in a frame. The position matters for
+// the whitening. (Header 0x00, check bytes 0x08, frame type 0x38, blocks from
+// 0x39.) The repair also uses those that aren't read, to tell where bits were lost.
+enum {
+    B_STATUS,
+#ifdef ENABLE_RS41_REPAIR
+    B_MEAS,
+#endif
+    B_GPS_INFO,
+#ifdef ENABLE_RS41_REPAIR
+    B_GPS_RAW,
+#endif
+    B_GPS_POS,
+#ifdef ENABLE_RS41_REPAIR
+    B_EMPTY,
+#endif
+    RS41_BLOCKS
+};
+
 static const struct {
     uint16_t pos;
     uint8_t  id, len, crc_bit;
-} rs41_blocks[] = {
-    {0x039, RS41_BLK_STATUS,   0x28, RS41_CRC_STATUS},
-    {0x093, RS41_BLK_GPS_INFO, 0x1E, RS41_CRC_GPS1},
-    {0x112, RS41_BLK_GPS_POS,  0x15, RS41_CRC_GPS3},
+} rs41_blocks[RS41_BLOCKS] = {
+    [B_STATUS]   = {0x039, RS41_BLK_STATUS,   0x28, RS41_CRC_STATUS},
+    [B_GPS_INFO] = {0x093, RS41_BLK_GPS_INFO, 0x1E, RS41_CRC_GPS1},
+    [B_GPS_POS]  = {0x112, RS41_BLK_GPS_POS,  0x15, RS41_CRC_GPS3},
+#ifdef ENABLE_RS41_REPAIR
+    [B_MEAS]     = {0x065, RS41_BLK_MEAS,     0x2A, RS41_CRC_PTU},
+    [B_GPS_RAW]  = {0x0B5, RS41_BLK_GPS_RAW,  0x59, RS41_CRC_GPS2},
+    [B_EMPTY]    = {0x12B, RS41_BLK_EMPTY,    0x11, RS41_CRC_EMPTY},
+#endif
 };
-#define RS41_BLOCKS     (sizeof(rs41_blocks) / sizeof(rs41_blocks[0]))
+
+// What the decoder reads
+#define RS41_CRC_WANTED (RS41_CRC_STATUS | RS41_CRC_GPS1 | RS41_CRC_GPS3)
 
 // First received bit highest.
 #define RS41_BIT(bits, n) (((bits)[(n) >> 3] >> (7u - ((n) & 7u))) & 1u)
@@ -313,7 +337,7 @@ static void rs41_ecef_to_lla(int32_t ecef_x_cm, int32_t ecef_y_cm, int32_t ecef_
 // ============================================================
 static void rs41_parse_status(RS41_Decoder_t *dec)
 {
-    const uint16_t pos = rs41_blocks[0].pos;
+    const uint16_t pos = rs41_blocks[B_STATUS].pos;
 
     // Frame number: 2 bytes at offset +2 from block start (after ID+LEN)
     dec->data.frame_nr = read_u16_le(&dec->frame[pos + 2]);
@@ -335,7 +359,7 @@ static void rs41_parse_status(RS41_Decoder_t *dec)
 // ============================================================
 static void rs41_parse_gps_time(RS41_Decoder_t *dec)
 {
-    const uint16_t pos = rs41_blocks[1].pos;
+    const uint16_t pos = rs41_blocks[B_GPS_INFO].pos;
 
     // GPS week: 2 bytes LE at data offset 0
     dec->data.gps_week = read_u16_le(&dec->frame[pos + 2]);
@@ -356,7 +380,7 @@ static void rs41_parse_gps_time(RS41_Decoder_t *dec)
 // ============================================================
 static void rs41_parse_gps_pos(RS41_Decoder_t *dec)
 {
-    const uint16_t pos = rs41_blocks[2].pos;
+    const uint16_t pos = rs41_blocks[B_GPS_POS].pos;
 
     // ECEF X, Y, Z in centimeters (4 bytes each, signed LE)
     int32_t ecef_x = read_i32_le(&dec->frame[pos + 2]);
@@ -407,8 +431,24 @@ void RS41_Init(RS41_Decoder_t *dec)
     memset(dec, 0, sizeof(RS41_Decoder_t));
 }
 
-// Reads block b from bit n on, descrambled, into its place in dec->frame. True
-// if it is that block and its CRC is right.
+// Byte `pos` of the frame, descrambled, from bit n on. Sent lowest bit first.
+static uint8_t rs41_read_byte(const uint8_t *bits, uint16_t n, uint16_t pos, bool inverted)
+{
+    uint8_t v = 0;
+    for (uint8_t k = 0; k < 8; k++, n++)
+        v |= (uint8_t)((RS41_BIT(bits, n) ^ inverted) << k);
+    return v ^ rs41_xor_mask[pos & (RS41_XOR_MASK_LEN - 1u)];
+}
+
+// Is block b in its place in the frame, with its CRC right?
+static bool rs41_is_block(const uint8_t *frame, uint8_t b)
+{
+    const uint16_t pos = rs41_blocks[b].pos;
+    return frame[pos] == rs41_blocks[b].id && frame[pos + 1u] == rs41_blocks[b].len && rs41_check_block_crc(frame, pos);
+}
+
+// Reads block b from bit n on into its place in dec->frame. True if it is that
+// block and its CRC is right.
 static bool rs41_read_block(RS41_Decoder_t *dec, uint8_t b, const uint8_t *bits, uint16_t count, uint16_t n, bool inverted)
 {
     const uint16_t pos = rs41_blocks[b].pos;
@@ -416,14 +456,9 @@ static bool rs41_read_block(RS41_Decoder_t *dec, uint8_t b, const uint8_t *bits,
 
     if (n + len * 8u > count)
         return false;
-    for (uint8_t i = 0; i < len; i++) {
-        uint8_t v = 0;
-        for (uint8_t k = 0; k < 8; k++, n++)           // sent lowest bit first
-            v |= (uint8_t)((RS41_BIT(bits, n) ^ inverted) << k);
-        dec->frame[pos + i] = v ^ rs41_xor_mask[(pos + i) & (RS41_XOR_MASK_LEN - 1u)];
-    }
-    return dec->frame[pos] == rs41_blocks[b].id && dec->frame[pos + 1] == rs41_blocks[b].len &&
-           rs41_check_block_crc(dec->frame, pos);
+    for (uint8_t i = 0; i < len; i++)
+        dec->frame[pos + i] = rs41_read_byte(bits, n + i * 8u, pos + i, inverted);
+    return rs41_is_block(dec->frame, b);
 }
 
 // A frame's position without its ID: is it the sonde we know? RS41s share
@@ -434,34 +469,294 @@ static bool rs41_near(int32_t a_1e6, int32_t b_1e6)
     return d > -50000 && d < 50000;
 }
 
+// Where the frame would begin, in bits, going by each block found: [1 + b] for
+// block b, [0] for the header, which only the repair looks for. It's less for
+// every bit lost before the block, and can be negative.
+typedef struct {
+    int16_t at[1 + RS41_BLOCKS];
+    bool    inverted;
+} RS41_Found_t;
+
+#define NOT_FOUND       INT16_MAX
+
+#ifdef ENABLE_RS41_REPAIR
+// ============================================================
+// Repair. The check bytes are a Reed-Solomon code, RS(255,231), over GF(256)
+// with polynomial 0x11D and the roots 2^0 to 2^23. A frame has two codewords:
+// 24 check bytes each, at 0x08 and 0x20, for every other byte from 0x38 on. Each
+// can put right 12 wrong bytes, wherever they are.
+// ============================================================
+#define ECC_CHECK       24u
+#define ECC_LEN         (ECC_CHECK + (RS41_FRAME_LEN - 0x38u) / 2u)   // the rest of the 255 are zeros
+#define REPAIR_TRIES    5u      // more never helped
+#define LOST_BITS_MAX   12      // between two blocks
+
+// Powers of 2 and their logarithms. In RAM, where there is more room, and made
+// at every repair: that takes no time to speak of.
+static uint8_t gf_exp[256], gf_log[256];
+
+static void gf_init(void)
+{
+    uint8_t x = 1;
+    for (uint8_t i = 0; i < 255u; i++) {
+        gf_exp[i] = x;
+        gf_log[x] = i;
+        x = (uint8_t)((x << 1) ^ ((x >> 7) * 0x1Du));
+    }
+}
+
+// a * 2^n, n below 255
+static uint8_t gf_shift(uint8_t a, uint8_t n)
+{
+    if (!a)
+        return 0;
+    uint16_t sum = gf_log[a] + n;
+    if (sum >= 255u)
+        sum -= 255u;
+    return gf_exp[sum];
+}
+
+static uint8_t gf_mul(uint8_t a, uint8_t b) { return b ? gf_shift(a, gf_log[b]) : 0; }
+
+// a / b
+static uint8_t gf_div(uint8_t a, uint8_t b)
+{
+    const uint8_t n = gf_log[b];
+    return n ? gf_shift(a, 255u - n) : a;
+}
+
+// Where byte i of codeword c is in the frame
+static uint16_t ecc_pos(uint8_t c, uint8_t i)
+{
+    return (i < ECC_CHECK) ? 0x08u + ECC_CHECK * c + i : 0x38u + 2u * (i - ECC_CHECK) + c;
+}
+
+// Corrects codeword c. False if it can't. It can also "correct" garbage into a
+// valid codeword, so check the CRCs.
+static bool ecc_correct(uint8_t *frame, uint8_t c)
+{
+    uint8_t syn[ECC_CHECK], loc[ECC_CHECK + 1], prev[ECC_CHECK + 1], tmp[ECC_CHECK + 1], val[ECC_CHECK];
+    uint8_t any = 0;
+
+    for (uint8_t j = 0; j < ECC_CHECK; j++) {
+        uint8_t v = 0;
+        for (uint8_t i = ECC_LEN; i--; )
+            v = gf_shift(v, j) ^ frame[ecc_pos(c, i)];
+        syn[j] = v;
+        any |= v;
+    }
+    if (!any)
+        return true;
+
+    // The locator, a polynomial that is zero at every wrong byte (Berlekamp-Massey)
+    memset(loc, 0, sizeof(loc));
+    loc[0] = 1;
+    memcpy(prev, loc, sizeof(prev));
+    uint8_t len = 0;
+    for (uint8_t r = 1; r <= ECC_CHECK; r++) {
+        uint8_t d = 0;
+        for (uint8_t i = 0; i < r; i++)
+            d ^= gf_mul(loc[i], syn[r - 1u - i]);
+        memmove(prev + 1, prev, ECC_CHECK);
+        prev[0] = 0;
+        if (!d)
+            continue;
+        for (uint8_t i = 0; i <= ECC_CHECK; i++)
+            tmp[i] = loc[i] ^ gf_mul(d, prev[i]);
+        if (2u * len < r) {
+            len = r - len;
+            for (uint8_t i = 0; i <= ECC_CHECK; i++)
+                prev[i] = gf_div(loc[i], d);
+        }
+        memcpy(loc, tmp, sizeof(loc));
+    }
+    uint8_t deg = ECC_CHECK;
+    while (!loc[deg])                   // loc[0] is 1
+        deg--;
+    if (deg != len || 2u * deg > ECC_CHECK)
+        return false;
+
+    for (uint8_t i = 0; i < deg; i++) {
+        val[i] = 0;
+        for (uint8_t j = 0; j <= i; j++)
+            val[i] ^= gf_mul(loc[j], syn[i - j]);
+    }
+
+    // Try every byte, and work out by how much it's wrong (Forney). At byte i the
+    // polynomials are taken at 2^-i, which is 2^x.
+    uint8_t found = 0;
+    for (uint8_t i = 0; i < ECC_LEN; i++) {
+        const uint8_t x = i ? 255u - i : 0;
+        uint8_t v = 0, top = 0, bottom = 0;
+        for (uint8_t k = deg + 1u; k--; )
+            v = gf_shift(v, x) ^ loc[k];
+        if (v)
+            continue;
+        for (uint8_t k = deg + 1u; k--; )       // the derivative, times 2^x: the odd terms
+            bottom = gf_shift(bottom, x) ^ ((k & 1u) ? loc[k] : 0);
+        if (!bottom)
+            return false;
+        for (uint8_t k = deg; k--; )
+            top = gf_shift(top, x) ^ val[k];
+        frame[ecc_pos(c, i)] ^= gf_div(top, bottom);
+        if (++found == deg)
+            return true;
+    }
+    return false;
+}
+
+// Puts the whole frame together from the blocks found, and corrects it. Between
+// two blocks that are out of step bits were lost, but not known where: so it
+// supposes the middle, and then up to 16 bytes to either side; the bytes that
+// then come out wrong are for the check bytes to put right. True if dec->frame
+// is a frame, with every block that is read good; if not, it is spoilt.
+static bool rs41_repair(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count, const RS41_Found_t *found, uint8_t ok)
+{
+    uint8_t done = 0;           // codewords that are right, 1 and 2: those stay
+
+    gf_init();
+    for (uint8_t t = 0; t < REPAIR_TRIES; t++) {
+        for (uint16_t p = 0x08; p < RS41_FRAME_LEN; p++) {
+            if (done & (1u << ((p < 0x38u) ? (p >= 0x20u) : (p & 1u))))
+                continue;
+
+            // The nearest found before and after, or the one this is in
+            uint16_t from = 0x08, to = RS41_FRAME_LEN;
+            int16_t  before = NOT_FOUND, after = NOT_FOUND;
+            for (uint8_t b = 0; b <= RS41_BLOCKS; b++) {
+                if (found->at[b] == NOT_FOUND)
+                    continue;
+                uint16_t start = 0x04, end = 0x08;
+                if (b) {
+                    start = rs41_blocks[b - 1u].pos;
+                    end   = start + ((ok & rs41_blocks[b - 1u].crc_bit) ? rs41_blocks[b - 1u].len + 4u : 2u);
+                }
+                if (p >= end) {
+                    before = found->at[b];
+                    from   = end;
+                } else {
+                    after = found->at[b];
+                    to    = start;
+                    if (p >= start)
+                        before = after;
+                    break;
+                }
+            }
+            if (before == NOT_FOUND)
+                before = after;
+            if (after == NOT_FOUND)
+                after = before;
+
+            const int16_t  move = (int16_t)((t + 1u) / 2u * 8u);
+            const int16_t  cut  = (int16_t)((from + to) / 2u) + ((t & 1u) ? move : -move);
+            const int16_t  n    = (((int16_t)p < cut) ? before : after) + (int16_t)(p * 8u);
+            // What wasn't received at all counts as wrong, too
+            dec->frame[p] = (n >= 0 && n + 8 <= (int16_t)count) ? rs41_read_byte(bits, (uint16_t)n, p, found->inverted) : 0;
+        }
+
+        for (uint8_t c = 0; c < 2; c++)
+            if (!(done & (1u << c)) && ecc_correct(dec->frame, c))
+                done |= 1u << c;
+        if (done == 3u) {
+            if (!rs41_is_block(dec->frame, B_STATUS) || !rs41_is_block(dec->frame, B_GPS_INFO) ||
+                !rs41_is_block(dec->frame, B_GPS_POS))
+                break;
+            dec->repair_tries = t + 1u;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Could block (or header) b begin the frame at `at`, given those already found?
+// Bits are only lost, never added, so it can't be later than one before it.
+static bool rs41_fits(const RS41_Found_t *found, uint8_t b, int16_t at)
+{
+    for (uint8_t k = 0; k <= RS41_BLOCKS; k++) {
+        const int16_t lost = (k < b) ? found->at[k] - at : at - found->at[k];
+        if (found->at[k] != NOT_FOUND && k != b && (lost < 0 || lost > LOST_BITS_MAX * ((k < b) ? b - k : k - b)))
+            return false;
+    }
+    return true;
+}
+#endif
+
+// Looks for the blocks at every bit, by their ID and length, and believes them
+// only if their CRC passes. Returns the crc_bits of those good, now in dec->frame.
+// For the repair it also looks for the header, and in a second pass for the other
+// blocks, without the CRC if they fit in: they show where the frame is, no more.
+static uint8_t rs41_find(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count, RS41_Found_t *found, bool second)
+{
+#ifndef ENABLE_RS41_REPAIR
+    (void)second;
+#endif
+    uint8_t  ok  = 0;
+    uint32_t reg = 0;
+
+    for (uint16_t i = 0; i < count; i++) {
+        reg = (reg >> 1) | ((uint32_t)RS41_BIT(bits, i) << 31);
+        if (i < 31u)
+            continue;
+        const uint16_t n = i - 31u;             // reg holds bits n to i
+#ifdef ENABLE_RS41_REPAIR
+        if (found->at[0] == NOT_FOUND && (reg == 0xF8129622u || reg == ~0xF8129622u)) {
+            found->at[0]    = (int16_t)(n - 4u * 8u);   // that is its second half
+            found->inverted = reg != 0xF8129622u;
+        }
+#endif
+        for (uint8_t b = 0; b < RS41_BLOCKS; b++) {
+            const uint16_t pos = rs41_blocks[b].pos;
+            if (found->at[1u + b] != NOT_FOUND)
+                continue;
+            const uint16_t diff = (uint16_t)reg ^ (uint16_t)(rs41_blocks[b].id | (rs41_blocks[b].len << 8)) ^
+                (uint16_t)(rs41_xor_mask[pos & (RS41_XOR_MASK_LEN - 1u)] | (rs41_xor_mask[(pos + 1u) & (RS41_XOR_MASK_LEN - 1u)] << 8));
+            if (diff != 0 && diff != 0xFFFFu)
+                continue;
+            const int16_t at = (int16_t)(n - pos * 8u);
+#ifdef ENABLE_RS41_REPAIR
+            if (second) {
+                if ((diff != 0) == found->inverted && rs41_fits(found, 1u + b, at))
+                    found->at[1u + b] = at;
+                continue;
+            }
+#endif
+            if (rs41_read_block(dec, b, bits, count, n, diff != 0)) {
+                found->at[1u + b] = at;
+                found->inverted   = diff != 0;
+                ok |= rs41_blocks[b].crc_bit;
+            }
+        }
+    }
+    return ok;
+}
+
 // The BK4819's modem gets nearly all of RS41's bits right, but now and then it
 // drops one, so what follows arrives early, and it may damage the header while
-// it settles. So this doesn't look for the header: it looks for each block, at
-// every bit, by its ID and length, and believes it only if its CRC passes.
+// it settles. So this doesn't look for the header, but for each block.
 bool RS41_Decode(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count)
 {
     RS41_Data_t *d = &dec->data;
-    uint16_t want[RS41_BLOCKS];
-    uint16_t reg = 0;
-    uint8_t  ok  = 0;
+    RS41_Found_t found;
+    for (uint8_t b = 0; b <= RS41_BLOCKS; b++)
+        found.at[b] = NOT_FOUND;
 
-    for (uint8_t b = 0; b < RS41_BLOCKS; b++) {
-        const uint16_t pos = rs41_blocks[b].pos;
-        want[b] = (uint16_t)((rs41_blocks[b].id ^ rs41_xor_mask[pos & (RS41_XOR_MASK_LEN - 1u)]) |
-                  ((rs41_blocks[b].len ^ rs41_xor_mask[(pos + 1u) & (RS41_XOR_MASK_LEN - 1u)]) << 8));
-    }
+    uint8_t ok = rs41_find(dec, bits, count, &found, false);
 
-    for (uint16_t i = 0; i < count; i++) {
-        reg = (uint16_t)((reg >> 1) | (RS41_BIT(bits, i) << 15));
-        if (i < 15u)
-            continue;
-        for (uint8_t b = 0; b < RS41_BLOCKS; b++) {
-            const bool inverted = (reg == (uint16_t)~want[b]);
-            if ((reg == want[b] || inverted) && !(ok & rs41_blocks[b].crc_bit) &&
-                rs41_read_block(dec, b, bits, count, i - 15u, inverted))
-                ok |= rs41_blocks[b].crc_bit;
+#ifdef ENABLE_RS41_REPAIR
+    dec->repair_tries = 0;
+    if ((ok != 0 || found.at[0] != NOT_FOUND) && (ok & RS41_CRC_WANTED) != RS41_CRC_WANTED) {
+        rs41_find(dec, bits, count, &found, true);
+        if (rs41_repair(dec, bits, count, &found, ok)) {
+            ok |= RS41_CRC_WANTED;
+            dec->frames_repaired++;
+        } else {
+            // Take the good blocks again
+            for (uint8_t b = 0; b < RS41_BLOCKS; b++)
+                if (ok & rs41_blocks[b].crc_bit)
+                    rs41_read_block(dec, b, bits, count, (uint16_t)(found.at[1u + b] + rs41_blocks[b].pos * 8u), found.inverted);
         }
     }
+#endif
 
     d->crc_ok = ok;
     if (ok == 0)
@@ -528,9 +823,9 @@ bool RS41_DecodeSlipped(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count
             if (!rs41_read_block(dec, b, bits, count, (uint16_t)(start + rs41_blocks[b].pos * 8u + shift), inverted))
                 continue;
             last = shift;
-            if (b == 0) { slip->status = shift; rs41_parse_status(dec); }
-            if (b == 1) rs41_parse_gps_time(dec);
-            if (b == 2) { slip->position = shift; rs41_parse_gps_pos(dec); }
+            if (b == B_STATUS) { slip->status = shift; rs41_parse_status(dec); }
+            if (b == B_GPS_INFO) rs41_parse_gps_time(dec);
+            if (b == B_GPS_POS) { slip->position = shift; rs41_parse_gps_pos(dec); }
             dec->data.crc_ok |= rs41_blocks[b].crc_bit;
             break;
         }

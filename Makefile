@@ -123,6 +123,13 @@ endif
 # builds a decode-only monitor with 552 more bytes to spare - see the
 # ENABLE_RS41_RELAY comment below for why that's worth doing even when flash
 # isn't the concern.
+# Repair damaged RS41 frames with their Reed-Solomon check bytes. Off by default:
+# `make ENABLE_RS41=1 ENABLE_RS41_REPAIR=1` adds it, for 1.7 KB of flash
+# and 0.5 KB of RAM.
+# On 2026-12-29's recordings it raised the frames with both ID and position from
+# 43% to 56%; in simulation it helps more with weak signals. Decoding a damaged
+# frame then takes up to 0.3 s, which a sonde that sends every second leaves free.
+ENABLE_RS41_REPAIR              ?= 0
 # RS41's "scan to open geo: link" QR-code screen (KEY_9 inside the app).
 # Off by default even when ENABLE_RS41=1 - the ~1.3KB from miniqr.c plus the
 # render code in radiosonde.c is real flash the amateur-band image doesn't
@@ -665,6 +672,9 @@ ifeq ($(ENABLE_APRS_TX_TEST),1)
 endif
 ifeq ($(ENABLE_RS41),1)
 	CFLAGS  += -DENABLE_RS41
+endif
+ifeq ($(ENABLE_RS41_REPAIR),1)
+	CFLAGS  += -DENABLE_RS41_REPAIR
 endif
 ifeq ($(ENABLE_RS41_LOG),1)
 	CFLAGS  += -DENABLE_RS41_LOG

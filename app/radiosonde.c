@@ -238,6 +238,10 @@ static void Sonde_DrawDiagnostic(void)
     Sonde_Line(2, str);
     sprintf(str, "WITH ID %u  POSITION %u", (unsigned)gSondeApp.decoder.frames_crc_ok, gSondeApp.positions);
     Sonde_Line(3, str);
+#ifdef ENABLE_RS41_REPAIR
+    sprintf(str, "REPAIRED %u", gSondeApp.decoder.frames_repaired);
+    Sonde_Line(4, str);
+#endif
     Sonde_Line(5, "SIDE KEYS: 500 HZ UP, DOWN");
     Sonde_Line(6, "* STEP  F SOUND  7 8 PAGES");
 }
@@ -467,11 +471,20 @@ static void Sonde_Decode(uint16_t bytes)
 {
     RS41_Decoder_t *dec = &gSondeApp.decoder;
     const RS41_Data_t *d = &dec->data;
+#ifdef ENABLE_RS41_LOG
+    const uint32_t started = gGlobalSysTickCounter;
+#endif
     const bool heard = RS41_Decode(dec, gCapture, bytes * 8u);
 
 #ifdef ENABLE_RS41_LOG
-    RS41_Log("CAP freq=%lu bytes=%u crc=%02X taken=%u rx=%lu ok=%lu", (unsigned long)gSondeApp.frequency * 10u,
-             bytes, d->crc_ok, heard, (unsigned long)dec->frames_received, (unsigned long)dec->frames_crc_ok);
+    const unsigned took_ms = (unsigned)(gGlobalSysTickCounter - started) * 10u;
+#ifdef ENABLE_RS41_REPAIR
+    const unsigned tries = dec->repair_tries;
+#else
+    const unsigned tries = 0;
+#endif
+    RS41_Log("CAP freq=%lu bytes=%u crc=%02X taken=%u rep=%u ms=%u rx=%lu ok=%lu", (unsigned long)gSondeApp.frequency * 10u,
+             bytes, d->crc_ok, heard, tries, took_ms, (unsigned long)dec->frames_received, (unsigned long)dec->frames_crc_ok);
     RS41_LogHex("HEX", gCapture, bytes);
     if (heard)
         RS41_LogFrame(d);

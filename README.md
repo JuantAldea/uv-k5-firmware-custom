@@ -121,6 +121,8 @@ release is at [Arm's GNU Toolchain downloads](https://developer.arm.com/download
 In it: the side keys tune by 500 Hz, up and down by the step that `*` sets,
 0 to 6 go to 400 to 406 MHz, 7 and 8 change the page, F is the sound, and PTT
 switches the relay on and off.
+`ENABLE_RS41_REPAIR=1` (off by default, 1.7 KB) also repairs damaged frames with
+their Reed-Solomon check bytes.
 
 ```bash
 make                     # APRS edition — this is the default build
