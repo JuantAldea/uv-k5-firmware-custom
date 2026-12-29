@@ -139,7 +139,7 @@ static bool Test_PttDown(void)
     return !GPIO_CheckBit(&GPIOC->DATA, GPIOC_PIN_PTT);
 }
 
-// 1 and 2 with the amplifier off, so only
+// 1 to 3 as the RS41 sender's (radiosonde.c): 1 and 2 with the amplifier off, so only
 // what leaks through is sent; 3 is the normal drive for the band with the amplifier on
 // but without bias. 4 to 7 add a quarter of the bias each: 7 is the lowest normal
 // power, LOW1. Measured on 402.5 MHz only, at a receiver without an antenna beside it:

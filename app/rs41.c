@@ -29,6 +29,13 @@ static const uint8_t rs41_xor_mask[RS41_XOR_MASK_LEN] = {
     0x78, 0x6E, 0x3B, 0xAE, 0xBF, 0x7B, 0x4C, 0xC1
 };
 
+#ifdef ENABLE_RS41_TX
+// The header, which isn't whitened, lowest bit first.
+static const uint8_t rs41_header[RS41_HEADER_LEN] = {
+    0x10, 0xB6, 0xCA, 0x11, 0x22, 0x96, 0x12, 0xF8
+};
+#endif
+
 #ifdef ENABLE_RS41_MODEM_TEST
 // As sent, first bit highest.
 static const uint64_t rs41_header_64 = 0x086D53884469481FULL;
@@ -833,4 +840,157 @@ bool RS41_DecodeSlipped(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count
     return dec->data.crc_ok != 0;
 }
 #endif
+
+#ifdef ENABLE_RS41_TX
+// ============================================================
+// Sending: see ENABLE_RS41_TX in the Makefile
+// ============================================================
+
+static void rs41_put_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void rs41_put_u32_le(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+static void rs41_put_i16_le(uint8_t *p, int16_t v)  { rs41_put_u16_le(p, (uint16_t)v); }
+static void rs41_put_i32_le(uint8_t *p, int32_t v)  { rs41_put_u32_le(p, (uint32_t)v); }
+
+// Writes [ID][LEN][DATA(len)][CRC16 LE] at *pos, advances *pos past it,
+// and returns a pointer to the data region for the caller to fill in
+// (finalize_block_crc below fills the CRC once the data is written).
+static uint8_t *rs41_write_block_header(uint8_t *frame, uint16_t *pos, uint8_t id, uint8_t len)
+{
+    frame[*pos] = id;
+    frame[*pos + 1] = len;
+    uint8_t *data = &frame[*pos + 2];
+    *pos = (uint16_t)(*pos + 2u + len + 2u);
+    return data;
+}
+
+static void rs41_finalize_block_crc(uint8_t *data_start, uint8_t len)
+{
+    uint16_t crc = rs41_crc16(data_start, len);
+    rs41_put_u16_le(data_start + len, crc);
+}
+
+// RS(255,231) over GF(256) with 0x11D and roots a^0..a^23, shortened: the
+// generator's coefficients, x^0 first (x^24's is 1).
+static const uint8_t rs41_rs_generator[24] = {
+    0x75, 0x90, 0xD9, 0x7F, 0xF7, 0xED, 0x01, 0xCE, 0x2B, 0x3D, 0x48, 0x82,
+    0x49, 0xE5, 0x96, 0x73, 0x66, 0xD8, 0xED, 0xB2, 0x46, 0xA9, 0x76, 0x7A
+};
+
+static uint8_t rs41_gf_mul(uint8_t a, uint8_t b)
+{
+    uint8_t p = 0;
+    while (b) {
+        if (b & 1u) p ^= a;
+        a = (uint8_t)((a << 1) ^ ((a & 0x80u) ? 0x1Du : 0u));
+        b >>= 1;
+    }
+    return p;
+}
+
+// Two interleaved codewords: codeword k covers every second byte from 56 + k,
+// its check bytes are at 8 + 24k. The highest power is the last byte sent.
+static void rs41_add_ecc(uint8_t *plain)
+{
+    for (uint8_t k = 0; k < 2; k++) {
+        uint8_t *r = &plain[RS41_HEADER_LEN + 24u * k];
+        memset(r, 0, 24);
+        for (int i = RS41_FRAME_LEN - 2 + k; i >= 56; i -= 2) {
+            const uint8_t f = plain[i] ^ r[23];
+            for (uint8_t j = 23; j > 0; j--)
+                r[j] = r[j - 1] ^ rs41_gf_mul(f, rs41_rs_generator[j]);
+            r[0] = rs41_gf_mul(f, rs41_rs_generator[0]);
+        }
+    }
+}
+
+void RS41_BuildFrame(uint8_t onair[RS41_FRAME_LEN], const RS41_TxData_t *d)
+{
+    uint8_t plain[RS41_FRAME_LEN];
+    memset(plain, 0, sizeof(plain));
+    memcpy(plain, rs41_header, RS41_HEADER_LEN);
+
+    plain[0x38] = 0x0F;  // frame type: standard length
+    uint16_t pos = 0x39; // the first block
+
+    uint8_t *status = rs41_write_block_header(plain, &pos, RS41_BLK_STATUS, 0x28);
+    rs41_put_u16_le(status + 0, d->frame_nr);
+    memcpy(status + 2, d->id, 8);
+    status[10] = 30;                                     // battery, 0.1 V
+    status[13] = 1;                                      // in flight
+    status[16] = 21;                                     // inside temperature
+    status[22] = 50;                                     // the calibration has pieces 0 to 50; this says
+                                                         // it's piece 0, always: so nobody gets it all
+    rs41_finalize_block_crc(status, 0x28);
+
+    // No sensors
+    rs41_finalize_block_crc(rs41_write_block_header(plain, &pos, RS41_BLK_MEAS, 0x2A), 0x2A);
+
+    uint8_t *time = rs41_write_block_header(plain, &pos, RS41_BLK_GPS_INFO, 0x1E);
+    rs41_put_u16_le(time + 0, d->gps_week);
+    rs41_put_u32_le(time + 2, d->gps_tow_ms);
+    rs41_finalize_block_crc(time, 0x1E);
+
+    // No raw satellite data
+    rs41_finalize_block_crc(rs41_write_block_header(plain, &pos, RS41_BLK_GPS_RAW, 0x59), 0x59);
+
+    uint8_t *place = rs41_write_block_header(plain, &pos, RS41_BLK_GPS_POS, 0x15);
+    for (uint8_t i = 0; i < 3; i++) {
+        rs41_put_i32_le(place + 4u * i, d->ecef_cm[i]);
+        rs41_put_i16_le(place + 12u + 2u * i, d->ecef_cm_s[i]);
+    }
+    place[18] = 9;                                       // satellites
+    place[19] = 3;                                       // the speed's accuracy
+    place[20] = 15;                                      // PDOP, 0.1
+    rs41_finalize_block_crc(place, 0x15);
+
+    // Empty block (0x76) up to the end, as real frames have, then the check bytes.
+    const uint8_t left = (uint8_t)(RS41_FRAME_LEN - pos - 4u);
+    uint8_t *empty_data = rs41_write_block_header(plain, &pos, 0x76, left);
+    rs41_finalize_block_crc(empty_data, left);
+    rs41_add_ecc(plain);
+
+    // Scramble: sync header is transmitted raw/unscrambled (real RS41
+    // protocol), everything from byte 8 on is XORed with the running mask -
+    // exactly what the RX side undoes.
+    memcpy(onair, plain, RS41_HEADER_LEN);
+    for (uint16_t i = RS41_HEADER_LEN; i < RS41_FRAME_LEN; i++)
+        onair[i] = plain[i] ^ rs41_xor_mask[i % RS41_XOR_MASK_LEN];
+}
+
+// A pretended flight, for a receiver to be checked against. The compiler works
+// these out: the target links no sin() or sqrt().
+#define TX_RAD(deg)     ((deg) * 0.017453292519943295)
+#define TX_SIN_LAT      __builtin_sin(TX_RAD(RS41_TX_LAT))
+#define TX_COS_LAT      __builtin_cos(TX_RAD(RS41_TX_LAT))
+#define TX_SIN_LON      __builtin_sin(TX_RAD(RS41_TX_LON))
+#define TX_COS_LON      __builtin_cos(TX_RAD(RS41_TX_LON))
+#define TX_E2           0.00669437999014
+#define TX_N            (6378137.0 / __builtin_sqrt(1.0 - TX_E2 * TX_SIN_LAT * TX_SIN_LAT))
+#define TX_EAST         (100.0 * RS41_TX_SPEED * __builtin_sin(TX_RAD(RS41_TX_COURSE)))
+#define TX_NORTH        (100.0 * RS41_TX_SPEED * __builtin_cos(TX_RAD(RS41_TX_COURSE)))
+#define TX_OUT          (100.0 * RS41_TX_CLIMB * TX_COS_LAT - TX_NORTH * TX_SIN_LAT)    // from the axis
+
+static const int32_t tx_start_cm[3] = {
+    (int32_t)__builtin_round(100.0 * (TX_N + RS41_TX_ALT) * TX_COS_LAT * TX_COS_LON),
+    (int32_t)__builtin_round(100.0 * (TX_N + RS41_TX_ALT) * TX_COS_LAT * TX_SIN_LON),
+    (int32_t)__builtin_round(100.0 * (TX_N * (1.0 - TX_E2) + RS41_TX_ALT) * TX_SIN_LAT),
+};
+
+static const int16_t tx_cm_s[3] = {
+    (int16_t)__builtin_round(TX_OUT * TX_COS_LON - TX_EAST * TX_SIN_LON),
+    (int16_t)__builtin_round(TX_OUT * TX_SIN_LON + TX_EAST * TX_COS_LON),
+    (int16_t)__builtin_round(TX_NORTH * TX_COS_LAT + 100.0 * RS41_TX_CLIMB * TX_SIN_LAT),
+};
+
+void RS41_TxFlight(RS41_TxData_t *d, uint16_t second)
+{
+    d->frame_nr   = second;
+    d->gps_week   = 2451;                                // it starts on 2026-12-27 at 12:00:00, GPS time
+    d->gps_tow_ms = (43200u + second) * 1000u;
+    for (uint8_t i = 0; i < 3; i++) {
+        d->ecef_cm[i]   = tx_start_cm[i] + (int32_t)tx_cm_s[i] * second;
+        d->ecef_cm_s[i] = tx_cm_s[i];
+    }
+}
+#endif // ENABLE_RS41_TX
 

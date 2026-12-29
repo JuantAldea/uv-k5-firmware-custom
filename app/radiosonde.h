@@ -47,4 +47,8 @@ extern SondeApp_t gSondeApp;
 // Main entry point — takes over the main loop (similar to APP_RunSpectrum)
 void APP_RunRadiosonde(void);
 
+// For the PC's commands (app/rs41_serial.c), while the screen is open; in 10 Hz.
+bool     APP_RadiosondeTune(uint32_t freq);      // false: not 400 to 406 MHz
+uint32_t APP_RadiosondeFrequency(void);
+
 #endif // APP_RADIOSONDE_H

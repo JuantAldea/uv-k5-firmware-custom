@@ -124,6 +124,30 @@ switches the relay on and off.
 `ENABLE_RS41_REPAIR=1` (off by default, 1.7 KB) also repairs damaged frames with
 their Reed-Solomon check bytes.
 
+**`make ENABLE_RS41_TX=1`** makes the radio send RS41 instead of relaying, to test
+receivers with. The APRS station is left out to make room. Open that screen, set
+the frequency there or with `--freq` below, and then either
+
+- let a PC do it, over the programming cable: `utils/rs41_send.py` takes the ID,
+  position, speed and so on from its options or a CSV file, or whole frames in
+  hex, and keys the radio itself (`--help` tells more):
+
+  ```bash
+  python3 utils/rs41_send.py /dev/ttyUSB0 --freq 402.5 --id TEST0001 --lat 45 --lon -93 --alt 1000 --count 30
+  ```
+
+  The radio stops at the end, on EXIT, and 3 s after it last heard from the PC.
+- or hold PTT: it sends a pretended flight, 12 m/s towards 60 degrees and 5 m/s up
+  (`RS41_TX_ID`, `RS41_TX_LAT`, `RS41_TX_LON` and `RS41_TX_ALT` say whose and from
+  where).
+
+Both send a frame a second. The power is for radios side by side on a table, far
+below the lowest normal level: 1, the least that was received, to 3. Up and down
+change it while sending, or `--power`; `--power-sweep` tries all three, for the
+receiver to show which suits. `RS41_TX_POWER` is what it starts with.
+400 to 406 MHz is the weather sondes' band: transmit only where you are
+authorized to.
+
 ```bash
 make                     # APRS edition — this is the default build
 make ENABLE_APRS=0       # plain radio, no APRS

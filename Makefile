@@ -168,7 +168,8 @@ endif
 # cooldown afterward so repeated presses can't spam the channel. Off by
 # default. NEVER SHIP A BUILD WITH THIS ON - this is for bench-testing this
 # firmware itself, not for use in the field. Needs ENABLE_RS41_RELAY=1, and
-# takes over KEY_9 from ENABLE_RS41_QR if both are somehow on (QR wins).
+# takes over KEY_9 from ENABLE_RS41_QR if both are somehow on (QR wins;
+# ENABLE_RS41_TX_TEST below is third in that priority chain).
 ENABLE_RS41_RELAY_TEST          ?= 0
 # In that build, a decoded sonde is relayed this many seconds after its frame, 1 to 9,
 # counted down on the screen, not at once: the RT-950 PRO that sends the RS41 frame has
@@ -184,6 +185,50 @@ ifeq ($(ENABLE_RS41_RELAY_TEST),1)
 APRS_BENCH_POWER                ?= 5
 endif
 APRS_BENCH_POWER                ?= 0
+# Send RS41: hold PTT on the Sonde screen and it sends a frame a second, like a
+# sonde, on the screen's frequency, for testing receivers:
+# `make ENABLE_RS41_TX=1`. It sends what a PC gives it over the programming cable
+# (utils/rs41_send.py), which can also press PTT. Without a PC it is a pretended
+# flight with RS41_TX_ID (8 characters) from the place below, at 12 m/s towards 60
+# degrees, climbing 5 m/s. To make room the APRS station is left out. Goes through the normal RADIO_PrepareTX()/TX_freq_check() gate.
+# 400-406 MHz is the weather sondes' band, so transmit only where you are
+# authorized to, and mind that nearby stations may pass what they hear to public
+# maps.
+ENABLE_RS41_TX                  ?= 0
+RS41_TX_ID                      ?= TEST00K5
+RS41_TX_LAT                     ?= 45.0
+RS41_TX_LON                     ?= -93.0
+RS41_TX_ALT                     ?= 1000.0
+# The power it starts with, 1 to 3, for radios side by side on a table without an
+# attenuator. An rdzTTGOSonde without an antenna beside it got (2026-12-29, noise
+# -100 dBm): 1: -86, 2: -78, 3: -46. The lowest normal level gave -12, too much, so
+# there is none above 3. The PC, or up and down while sending, change it. Also for
+# ENABLE_RS41_TX_TEST.
+RS41_TX_POWER                   ?= 1
+# Dev/test aid: PTT on the Sonde screen sends RS41 frames ("TEST0001") at
+# RS41_TX_POWER, for another receiver to decode, trying every way the BK4819 might
+# manage 4800 baud: its FSK modem, and the processor moving the carrier itself.
+# Goes through the normal RADIO_PrepareTX()/TX_freq_check() gate, so an
+# ENABLE_AMATEUR_BAND_ONLY=1 build refuses the 400-406 MHz sonde band. Transmit
+# only where you are authorized to. NEVER SHIP a build with this on.
+# To make room the APRS station is left out: `make ENABLE_RS41_TX_TEST=1` does it
+# all, with the serial log.
+ENABLE_RS41_TX_TEST             ?= 0
+RS41_TX_TEST_FREQUENCY          ?= 40250000
+# 0 = every trial in sonde_trials[] (app/radiosonde.c), or the frame number of
+# the one to send, once a receiver has shown which it decodes.
+RS41_TX_TEST_ONLY               ?= 0
+ifeq ($(ENABLE_RS41_TX_TEST),1)
+    ENABLE_RS41 := 1
+    ENABLE_RS41_LOG := 1
+    ENABLE_RS41_TX := 1
+endif
+ifeq ($(ENABLE_RS41_TX),1)
+    ENABLE_RS41 := 1
+ifneq ($(ENABLE_RS41_TX_TEST),1)
+    ENABLE_RS41_LOG := 1
+endif
+endif
 # Bench test: F + 9 opens a screen that sends numbered APRS packets while PTT is
 # held, for another receiver to decode, with real 1200/2200 Hz tones or with the
 # chip's modem as the firmware did before: see app/aprs_tx_test.c. The packets are
@@ -209,6 +254,11 @@ ifeq ($(ENABLE_APRS_TX_TEST),1)
 endif
 ifeq ($(ENABLE_RS41),1)
     ENABLE_RS41_RELAY := 1
+ifeq ($(ENABLE_RS41_TX),1)
+    ENABLE_RS41_RELAY := 0
+    ENABLE_APRS := 0
+    ENABLE_FEAT_F4HWN_RESUME_STATE := 0
+endif
     ENABLE_AM_FIX := 0
     ENABLE_RSSI_BAR := 0
     ENABLE_UART_RC := 0
@@ -416,6 +466,9 @@ endif
 endif
 ifeq ($(ENABLE_RS41_LOG),1)
 	OBJS += app/rs41_log.o
+endif
+ifeq ($(ENABLE_RS41_TX)$(ENABLE_RS41_TX_TEST),10)
+	OBJS += app/rs41_serial.o
 endif
 ifeq ($(ENABLE_RS41_QR),1)
 	OBJS += app/miniqr.o
@@ -688,6 +741,15 @@ endif
 ifeq ($(ENABLE_RS41_RELAY_TEST),1)
 	CFLAGS  += -DENABLE_RS41_RELAY_TEST -DRS41_RELAY_TEST_WAIT=$(RS41_RELAY_TEST_WAIT)u
 endif
+ifeq ($(ENABLE_RS41_TX),1)
+	CFLAGS  += -DENABLE_RS41_TX -DRS41_TX_LAT=$(RS41_TX_LAT) -DRS41_TX_LON=$(RS41_TX_LON) -DRS41_TX_ALT=$(RS41_TX_ALT) -DRS41_TX_POWER=$(RS41_TX_POWER)
+endif
+ifeq ($(ENABLE_RS41_TX)$(ENABLE_RS41_TX_TEST),10)
+	CFLAGS  += -DENABLE_RS41_TX_SERIAL -DRS41_TX_ID=\"$(RS41_TX_ID)\"
+endif
+ifeq ($(ENABLE_RS41_TX_TEST),1)
+	CFLAGS  += -DENABLE_RS41_TX_TEST -DRS41_TX_TEST_FREQUENCY=$(RS41_TX_TEST_FREQUENCY) -DRS41_TX_TEST_ONLY=$(RS41_TX_TEST_ONLY)
+endif
 ifeq ($(ENABLE_RS41_QR),1)
 	CFLAGS  += -DENABLE_RS41_QR
 endif
@@ -898,7 +960,7 @@ bsp/dp32g030/%.h: hardware/dp32g030/%.def
 # The RS41 and APRS test objects are only in OBJS when their flags are on, so a
 # plain `make clean` would leave them behind, built with the old flags.
 RS41_OBJS = app/rs41.o app/radiosonde.o app/rs41_log.o app/rs41_modem_test.o app/miniqr.o
-RS41_OBJS += app/aprs_tx_test.o
+RS41_OBJS += app/aprs_tx_test.o app/rs41_serial.o
 
 # What a command line gives: make features ENABLE_RS41=1 ...
 FEATURES = APRS_TX APRS_RX APRS_TX_PC APRS_RX_PC

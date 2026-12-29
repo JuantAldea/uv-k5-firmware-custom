@@ -12,6 +12,10 @@
 #include "radiosonde.h"
 #include "rs41.h"
 #include "rs41_log.h"
+#ifdef ENABLE_RS41_TX_SERIAL
+#include "rs41_serial.h"
+#include "uart.h"
+#endif
 #if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
 // Must come before driver/bk4819.h: both define APRS_MAX_PACKET_SIZE, and
 // only bk4819.h's #define is guarded against a prior definition.
@@ -28,12 +32,15 @@
 #include "../driver/st7565.h"
 #include "../driver/system.h"
 #include "../external/printf/printf.h"
+#include "../frequencies.h"
+#include "../functions.h"
 #include "../helper/battery.h"
 #include "../misc.h"
 #include "../radio.h"
 #include "../settings.h"
 #include "../ui/helper.h"
 #include "../ui/ui.h"
+#include "app.h"
 
 #ifdef ENABLE_RS41_QR
 extern void miniqr_encode(const char *text, uint8_t qrcode[25][25]);
@@ -46,6 +53,13 @@ extern volatile uint32_t gGlobalSysTickCounter;  // scheduler.c, 10 ms
 #define SONDE_FREQ_END     40600000u   // 406 MHz
 #define SONDE_FREQ_DEFAULT 40250050u   // 402.5005 MHz: the bench transmitter is a little high
 #define SONDE_FINE_STEP    50u         // 500 Hz; the modem wants to be about that close
+
+#ifdef ENABLE_RS41_TX_TEST
+// Set by the Makefile; see ENABLE_RS41_TX_TEST there.
+#ifndef RS41_TX_TEST_FREQUENCY
+#define RS41_TX_TEST_FREQUENCY 43350000   // 433.500 MHz
+#endif
+#endif
 
 // The only thing kept in the EEPROM: the aprs tree's map (settings.c) leaves
 // one free 8-byte row, at 0x0E28 (0x0E30 is APRS_EE_A).
@@ -243,7 +257,11 @@ static void Sonde_DrawDiagnostic(void)
     Sonde_Line(4, str);
 #endif
     Sonde_Line(5, "SIDE KEYS: 500 HZ UP, DOWN");
+#ifdef ENABLE_RS41_TX
+    Sonde_Line(6, "* STEP F SOUND 7 8 PAGES PTT TX");
+#else
     Sonde_Line(6, "* STEP  F SOUND  7 8 PAGES");
+#endif
 }
 
 static void Sonde_DrawAngle(uint8_t line, const char *name, int32_t v_1e6, const char *hemispheres)
@@ -367,6 +385,341 @@ static void Sonde_Render(void)
     ST7565_BlitFullScreen();
 }
 
+#ifdef ENABLE_RS41_TX
+// ============================================================
+// Sending
+// ============================================================
+
+static bool Sonde_PttDown(void)
+{
+    return !GPIO_CheckBit(&GPIOC->DATA, GPIOC_PIN_PTT);
+}
+
+static VFO_Info_t sonde_saved_vfo;
+
+// Power levels for a table with no attenuator, all far below the lowest normal one:
+// 1 and 2 with the amplifier off, so only what leaks through is sent; 3 with it on
+// but without bias. How strong each is: see RS41_TX_POWER in the Makefile.
+#define TX_POWER_MAX    3u
+
+static uint8_t sonde_power = RS41_TX_POWER;
+
+static void Sonde_SetPower(uint8_t level)
+{
+    static const uint8_t reg_36[TX_POWER_MAX] = {0x22, 0x3F, 0xA2};
+    sonde_power = (level < 1u) ? 1u : (level > TX_POWER_MAX) ? TX_POWER_MAX : level;
+    BK4819_WriteRegister(BK4819_REG_36, reg_36[sonde_power - 1u]);
+    BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, sonde_power == TX_POWER_MAX);
+}
+
+// Keys the transmitter through the normal RADIO_PrepareTX() gate like every other
+// transmission. False if that refused.
+static bool Sonde_TxBegin(uint32_t freq)
+{
+    // It sends on the RX VFO, which dual watch may have left on the other one.
+    gEeprom.RX_VFO = gEeprom.TX_VFO;
+    gRxVfo         = gTxVfo;
+
+    // A plain one: FM, simplex, no tones, no busy lock. What the main screen is set
+    // to must not matter; its mode or locks made this refuse to transmit. The
+    // radio's own F Lock still counts.
+    sonde_saved_vfo = *gTxVfo;
+    RADIO_InitInfo(gTxVfo, FREQ_CHANNEL_FIRST + BAND6_400MHz, freq);   // the airband's channel would make it AM
+    gTxVfo->TXP_CalculatedSetting = 0;     // nothing more than asked for at key-up
+    BATTERY_Measure();
+    gTxAmplifierLater = true;
+    RADIO_PrepareTX();
+    gTxAmplifierLater = false;
+    // It has beeped if it refused: battery, or a frequency this build or F_LOCK
+    // doesn't allow.
+    if (gCurrentFunction != FUNCTION_TRANSMIT)
+        return false;
+    Sonde_SetPower(sonde_power);
+    return true;
+}
+
+static void Sonde_TxEnd(bool keyed)
+{
+    if (keyed) {
+        APP_EndTransmission();
+        FUNCTION_Select(FUNCTION_FOREGROUND);
+    }
+    *gTxVfo = sonde_saved_vfo;
+    RADIO_SelectVfos();
+    Sonde_SetupReceiver(gSondeApp.frequency);
+}
+
+static void Sonde_TxShow(const char *top, const char *line, const char *bottom)
+{
+    UI_DisplayClear();
+    GUI_DisplaySmallest(top, 0, 8, false, true);
+    GUI_DisplaySmallest(line, 0, 24, false, true);
+    GUI_DisplaySmallest(bottom, 0, 40, false, true);
+    ST7565_BlitFullScreen();
+}
+
+// Not back to the screen, or out to the main one, with a key still held: the main
+// screen would transmit.
+static void Sonde_TxWaitForKeys(void)
+{
+    while (Sonde_PttDown() || KEYBOARD_Poll() != KEY_INVALID)
+        SYSTEM_DelayMs(20);
+    SYSTEM_DelayMs(50);
+}
+
+#ifdef ENABLE_RS41_TX_SERIAL
+#define TX_LEAD_10MS    40u         // plain carrier before the first frame: receivers want it settled
+#define TX_SECONDS_MAX  180u        // of one press on the radio
+
+static void Sonde_PollSerial(void)
+{
+    if (UART_IsCommandAvailable())
+        UART_HandleCommand();
+}
+
+// Data on the programming cable may reach the PTT line, so it has to be down all
+// the time: a byte holds it for 0.25 ms at most.
+static bool Sonde_PttPressed(void)
+{
+    for (uint8_t i = 0; i < 20; i++) {
+        if (!Sonde_PttDown())
+            return false;
+        SYSTEM_DelayMs(1);
+    }
+    return true;
+}
+
+static void Sonde_BatteryText(char *s)
+{
+    sprintf(s, "BATTERY TOO %s: %u.%02u V", gBatteryDisplayLevel ? "HIGH" : "LOW",
+            gBatteryVoltageAverage / 100u, gBatteryVoltageAverage % 100u);
+}
+
+// A frame a second, as a sonde does, on the screen's frequency, while PTT is held
+// on the radio or by the PC. They are the PC's frames if it sends any, or else a
+// pretended flight's. That goes on between presses, so the frame number shows how
+// long it was. Up and down change the power. It stops when the battery is low.
+static void Sonde_Transmit(void)
+{
+    static const RS41_TxTrial_t modem = {.method = RS41_TX_MODEM, .gain = 80};
+    static uint32_t flight_start;
+    RS41_TxData_t data;
+    char top[24], line[40], bottom[40];
+
+    static_assert(sizeof(RS41_TX_ID) == sizeof(data.id) + 1, "RS41_TX_ID: 8 characters");
+    memcpy(data.id, RS41_TX_ID, sizeof(data.id));
+
+    if (flight_start == 0)
+        flight_start = gGlobalSysTickCounter;
+
+    const bool keyed   = Sonde_TxBegin(gSondeApp.frequency);
+    bool       refused = !keyed;
+    if (!keyed) {
+        // The reasons RADIO_PrepareTX() has, in its order
+        if (TX_freq_check(gSondeApp.frequency) != 0 && gTxVfo->TX_LOCK)
+            sprintf(line, "FREQUENCY LOCKED: F LOCK %u", gSetting_F_LOCK);
+        else if (SerialConfigInProgress())
+            strcpy(line, "A PC PROGRAM IS SETTING IT UP");
+        else if (gBatteryDisplayLevel == 0 || gBatteryDisplayLevel > 6)
+            Sonde_BatteryText(line);
+        else
+            strcpy(line, "CHANNEL BUSY");
+    } else {
+        // Between frames, too, there must be nothing but the carrier
+        const uint16_t mic = BK4819_ReadRegister(BK4819_REG_7D);
+        const uint16_t css = BK4819_ReadRegister(BK4819_REG_51);
+        BK4819_WriteRegister(BK4819_REG_7D, mic & ~0x1Fu);
+        BK4819_WriteRegister(BK4819_REG_51, 0);
+
+        uint32_t second = (gGlobalSysTickCounter + TX_LEAD_10MS - flight_start) / 100u + 1u;
+        uint16_t sent   = 0;
+        bool     fed    = false;
+        bool     pc_power = false;
+        KEY_Code_t last_key = KEY_INVALID;
+        uint8_t    low = 0;
+        for (uint16_t n = 0; n < TX_SECONDS_MAX || RS41_SerialKeyed(); n++, second++) {
+            uint8_t    own[RS41_FRAME_LEN];
+            const bool flight = !RS41_SerialFed();
+            if (flight) {
+                RS41_TxFlight(&data, (uint16_t)second);
+                RS41_BuildFrame(own, &data);
+            }
+
+            bool stop = false;
+            while (!stop && (int32_t)(gGlobalSysTickCounter - flight_start - second * 100u) < 0) {
+                Sonde_PollSerial();
+                // Never the flight after the PC's frames: they'd be taken for one sonde's
+                stop = (!Sonde_PttDown() && !RS41_SerialKeyed()) || (fed && !RS41_SerialFed());
+                const uint8_t power = RS41_SerialTakePower();
+                if (power != RS41_SERIAL_SAME_POWER) {
+                    Sonde_SetPower(power);
+                    pc_power = true;
+                }
+                const KEY_Code_t key = KEYBOARD_Poll();
+                if (key == KEY_EXIT) {
+                    RS41_SerialStop();
+                    stop = true;
+                } else if (key != last_key) {
+                    if (key == KEY_UP)
+                        Sonde_SetPower(sonde_power + 1u);
+                    else if (key == KEY_DOWN)
+                        Sonde_SetPower(sonde_power - 1u);
+                }
+                last_key = key;
+                SYSTEM_DelayMs(2);
+            }
+            if (stop)
+                break;
+
+            // Three seconds in a row, not to stop for a dip: sending itself pulls the
+            // voltage down somewhat.
+            BATTERY_Measure();
+            low = gBatteryDisplayLevel ? 0 : low + 1u;
+            if (low == 3u) {
+                Sonde_BatteryText(line);
+                refused = true;
+                break;
+            }
+
+            const uint8_t *frame = RS41_SerialFrame();
+            fed = RS41_SerialFed();
+            if (frame == NULL) {
+                if (!flight || fed) {
+                    Sonde_TxShow("CARRIER ON", "WAITING FOR DATA FROM THE PC", "");
+                    continue;
+                }
+                frame = own;
+            }
+
+            const uint16_t ms = BK4819_TransmitRS41(frame, &modem, gSondeApp.frequency);
+            sent++;
+            sprintf(top, "SENT: %u  POWER: %u OF %u", sent, sonde_power, TX_POWER_MAX);
+            if (frame != own) {
+                RS41_SerialSent();
+                strcpy(line, "DATA FROM THE PC");
+                bottom[0] = 0;
+            } else {
+                sprintf(line, "ID: %.8s  #%u", data.id, data.frame_nr);
+                sprintf(bottom, "%uM  %uM/S TO %u  UP %uM/S", (unsigned)RS41_TX_ALT + (unsigned)RS41_TX_CLIMB * data.frame_nr,
+                        (unsigned)RS41_TX_SPEED, (unsigned)RS41_TX_COURSE, (unsigned)RS41_TX_CLIMB);
+            }
+#ifdef ENABLE_RS41_LOG
+            RS41_Log("SENT %s n=%u ms=%u power=%u", line, sent, ms, sonde_power);
+#else
+            (void)ms;
+#endif
+            Sonde_TxShow(top, line, bottom);
+        }
+
+        // What the PC asked for ends with it: the next PTT mustn't be as strong
+        if (pc_power)
+            sonde_power = RS41_TX_POWER;
+        BK4819_WriteRegister(BK4819_REG_7D, mic);
+        BK4819_WriteRegister(BK4819_REG_51, css);
+    }
+    Sonde_TxEnd(keyed);
+    if (refused) {
+        RS41_SerialStop();
+#ifdef ENABLE_RS41_LOG
+        RS41_Log("REFUSED %s", line);
+#endif
+        Sonde_TxShow(keyed ? "TX STOPPED" : "TX REFUSED", line, "");
+        SYSTEM_DelayMs(3000);
+    }
+    Sonde_TxWaitForKeys();
+}
+#endif
+
+#endif
+
+#ifdef ENABLE_RS41_TX_TEST
+// Sends RS41 frames ("TEST0001") for another receiver to decode, through the
+// normal RADIO_PrepareTX() gate like every other transmission. See the
+// ENABLE_RS41_TX_TEST comment in the Makefile.
+//
+// How this chip sends 4800 baud isn't known, so PTT tries every way there is, a
+// frame each; the frame number says which one a receiver heard.
+static const RS41_TxTrial_t sonde_trials[] = {
+    // Plan A, the FSK modem: gain (the deviation) and polarity.
+    {  32, RS41_TX_MODEM,  32, false, 0, 0, 0}, {1032, RS41_TX_MODEM,  32, true, 0, 0, 0},
+    {  48, RS41_TX_MODEM,  48, false, 0, 0, 0}, {1048, RS41_TX_MODEM,  48, true, 0, 0, 0},
+    {  64, RS41_TX_MODEM,  64, false, 0, 0, 0}, {1064, RS41_TX_MODEM,  64, true, 0, 0, 0},
+    {  80, RS41_TX_MODEM,  80, false, 0, 0, 0}, {1080, RS41_TX_MODEM,  80, true, 0, 0, 0},
+    {  96, RS41_TX_MODEM,  96, false, 0, 0, 0}, {1096, RS41_TX_MODEM,  96, true, 0, 0, 0},
+    { 112, RS41_TX_MODEM, 112, false, 0, 0, 0}, {1112, RS41_TX_MODEM, 112, true, 0, 0, 0},
+    // Plan B, the frequency written once a bit: exact deviation and polarity,
+    // if the chip takes it while it transmits.
+    {2001, RS41_TX_RETUNE,       0, false, 0, 0, 0},
+    {2002, RS41_TX_RETUNE_LATCH, 0, false, 0, 0, 0},
+    // Plan B, a constant sub-tone level scaled once a bit. Hiram's figures for
+    // the BK4829 at gain 64: 0.0903 Hz x 2^REG_40<11:8> x (252 + REG_40<7:0>).
+    // So 2.4 kHz either way, then half and twice that in case the BK4819
+    // differs, then the range Hiram itself uses. Which sign of the code goes up
+    // is not certain either: 3xxx and 4xxx.
+    {3001, RS41_TX_SUBTONE, 64, false, 0x000, 0x7AD, 241}, {4001, RS41_TX_SUBTONE, 64, true, 0x000, 0x7AD, 241},
+    {3002, RS41_TX_SUBTONE, 64, false, 0x000, 0x6AD, 121}, {4002, RS41_TX_SUBTONE, 64, true, 0x000, 0x6AD, 121},
+    {3003, RS41_TX_SUBTONE, 64, false, 0x000, 0x8AD, 481}, {4003, RS41_TX_SUBTONE, 64, true, 0x000, 0x8AD, 481},
+    {3004, RS41_TX_SUBTONE, 64, false, 0x800, 0x8D5, 823}, {4004, RS41_TX_SUBTONE, 64, true, 0x800, 0x8D5, 823},
+    // Plan B, the same level turned over once a bit.
+    {3005, RS41_TX_SUBTONE_FLIP, 64, false, 0x6AD, 0x6AD, 0}, {4005, RS41_TX_SUBTONE_FLIP, 64, true, 0x6AD, 0x6AD, 0},
+};
+
+static void Sonde_TxTest(void)
+{
+    static const char *const names[] = {"A MODEM", "B FREQ", "B FREQ+CAL", "B SUBTONE", "B FLIP"};
+    char str[32];
+
+    const bool keyed = Sonde_TxBegin(RS41_TX_TEST_FREQUENCY);
+
+#ifdef ENABLE_RS41_LOG
+    RS41_Log("TX khz=%lu keyed=%u", (unsigned long)RS41_TX_TEST_FREQUENCY / 100u, keyed);
+#endif
+
+    bool stop     = !keyed;
+    bool released = false;
+
+    for (uint8_t i = 0; !stop && i < ARRAY_SIZE(sonde_trials); i++) {
+        const RS41_TxTrial_t *t = &sonde_trials[i];
+        if (RS41_TX_TEST_ONLY != 0 && t->nr != RS41_TX_TEST_ONLY)
+            continue;
+
+        uint8_t onair[RS41_FRAME_LEN];
+        RS41_TxData_t data;
+        RS41_TxFlight(&data, 1);
+        memcpy(data.id, "TEST0001", 8);
+        data.frame_nr = t->nr;
+        RS41_BuildFrame(onair, &data);
+
+        // Bare carrier first: a receiver tunes itself on the preamble, so the
+        // carrier has to have settled by then.
+        for (uint8_t n = 0; n < 40 && !stop; n++) {
+            SYSTEM_DelayMs(10);
+            if (!Sonde_PttDown())
+                released = true;
+            stop = (released && Sonde_PttDown()) || KEYBOARD_Poll() == KEY_EXIT;
+        }
+        if (stop)
+            break;
+
+        const uint16_t ms = BK4819_TransmitRS41(onair, t, RS41_TX_TEST_FREQUENCY);
+
+        sprintf(str, "SENT %u  %u MS", t->nr, ms);
+        Sonde_TxShow(names[t->method], str, "EXIT OR PTT AGAIN: STOP");
+#ifdef ENABLE_RS41_LOG
+        RS41_Log("SENT nr=%u method=%u gain=%u inv=%u lo=%x hi=%x ms=%u",
+                 t->nr, t->method, t->gain, t->invert, t->low, t->high, ms);
+#endif
+    }
+
+    if (!keyed)
+        Sonde_TxShow("TX REFUSED", "BATTERY, TX OR F LOCK, NOT FM", "");
+    Sonde_TxEnd(keyed);
+    RS41_Init(&gSondeApp.decoder);
+    SYSTEM_DelayMs(1500);
+    Sonde_TxWaitForKeys();
+}
+#endif
+
 // ============================================================
 // Keys. Returns true to leave.
 // ============================================================
@@ -379,6 +732,21 @@ static void Sonde_Tune(uint32_t freq)
     gSondeApp.last_frame_s = NEVER;
     Sonde_SetupReceiver(freq);
 }
+
+#ifdef ENABLE_RS41_TX_SERIAL
+bool APP_RadiosondeTune(uint32_t freq)
+{
+    if (freq < SONDE_FREQ_START || freq > SONDE_FREQ_END)
+        return false;
+    Sonde_Tune(freq);
+    return true;
+}
+
+uint32_t APP_RadiosondeFrequency(void)
+{
+    return gSondeApp.frequency;
+}
+#endif
 
 // The same sonde, a little closer
 static void Sonde_FineTune(int32_t by)
@@ -579,6 +947,9 @@ void APP_RunRadiosonde(void)
     // The main screen usually leaves it on, and this is loud noise
     AUDIO_AudioPathOff();
     Sonde_SetupReceiver(gSondeApp.frequency);
+#ifdef ENABLE_RS41_TX_SERIAL
+    RS41_SerialOpen(true);
+#endif
 
     KEY_Code_t last_key    = KEY_9;        // still down from F + 9
     uint32_t   last_poll   = gGlobalSysTickCounter;
@@ -620,6 +991,22 @@ void APP_RunRadiosonde(void)
             }
             ptt_was_down = ptt_down;
 #endif
+#ifdef ENABLE_RS41_TX
+#ifdef ENABLE_RS41_TX_SERIAL
+            Sonde_PollSerial();
+            if (RS41_SerialKeyed() || Sonde_PttPressed()) {
+                RS41_SerialSending(true);
+                Sonde_Transmit();
+                RS41_SerialSending(false);
+            }
+#else
+            if (Sonde_PttDown()) {
+                SYSTEM_DelayMs(20);
+                if (Sonde_PttDown())
+                    Sonde_TxTest();
+            }
+#endif
+#endif
 
             const KEY_Code_t key = KEYBOARD_Poll();
             if (key != last_key) {
@@ -652,6 +1039,9 @@ void APP_RunRadiosonde(void)
         }
     }
 
+#ifdef ENABLE_RS41_TX_SERIAL
+    RS41_SerialOpen(false);
+#endif
     Sonde_SaveFrequency();
 
     AUDIO_AudioPathOff();

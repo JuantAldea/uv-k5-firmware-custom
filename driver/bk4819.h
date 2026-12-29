@@ -177,4 +177,30 @@ void     BK4819_PlayDTMFEx(bool bLocalLoopback, char Code);
     void     BK4819_TransmitAFSKPacket(const uint8_t *data, uint16_t length);
 #endif
 
+#ifdef ENABLE_RS41_TX
+    // Ways to make the chip send an RS41 frame. The first is the one to use; the
+    // others are only in the ENABLE_RS41_TX_TEST build.
+    enum {
+        RS41_TX_MODEM,          // its FSK modem at 4800 baud, plan A
+        RS41_TX_RETUNE,         // plan B: write the frequency, once a bit
+        RS41_TX_RETUNE_LATCH,   //   and REG_30<15> off and on, so that it counts
+        RS41_TX_SUBTONE,        // plan B: a constant DCS level scaled by REG_40
+        RS41_TX_SUBTONE_FLIP,   //   or turned over by REG_51<13>
+    };
+
+    typedef struct {
+        uint16_t nr;            // frame number: tells the receiver which trial it hears
+        uint8_t  method;
+        uint8_t  gain;          // REG_70 (modem) or REG_51 (sub-tone)
+        bool     invert;        // polarity
+        uint16_t low, high;     // sub-tone: REG_40<11:0> for a 0 and a 1
+        uint16_t centre;        // sub-tone: how far up that puts the signal, 10 Hz
+    } RS41_TxTrial_t;
+
+    // RADIO_PrepareTX() must have keyed the transmitter on `frequency`. Returns
+    // how long the frame took in ms: 600 is right. The modem gives 1200 if it is
+    // stuck at 2400 baud and 0 if it never reported the end.
+    uint16_t BK4819_TransmitRS41(const uint8_t frame[320], const RS41_TxTrial_t *t, uint32_t frequency);
+#endif
+
 #endif

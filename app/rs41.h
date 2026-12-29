@@ -103,4 +103,33 @@ typedef struct {
 bool RS41_DecodeSlipped(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count, RS41_Slip_t *slip);
 #endif
 
+#ifdef ENABLE_RS41_TX
+typedef struct {
+    char     id[8];              // not a real sonde's: a letter and seven digits
+    uint16_t frame_nr;
+    uint16_t gps_week;
+    uint32_t gps_tow_ms;
+    int32_t  ecef_cm[3];         // position and speed, earth-fixed (WGS84)
+    int16_t  ecef_cm_s[3];
+} RS41_TxData_t;
+
+// The pretended flight's start, and how it moves: a straight line. Degrees, m, m/s.
+#ifndef RS41_TX_LAT
+#define RS41_TX_LAT     45.0
+#define RS41_TX_LON     -93.0
+#define RS41_TX_ALT     1000.0
+#endif
+#define RS41_TX_SPEED   12.0
+#define RS41_TX_COURSE  60.0
+#define RS41_TX_CLIMB   5.0
+
+// Everything but the ID, `second` seconds into it. That is the frame number, too:
+// a sonde sends one a second.
+void RS41_TxFlight(RS41_TxData_t *d, uint16_t second);
+
+// A whole frame as a real sonde sends it, scrambled and with its check bytes, but
+// without sensors. Bytes are in frame order; each goes out lowest bit first.
+void RS41_BuildFrame(uint8_t onair[RS41_FRAME_LEN], const RS41_TxData_t *d);
+#endif
+
 #endif // APP_RS41_H

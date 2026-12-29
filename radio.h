@@ -150,7 +150,7 @@ extern DCS_CodeType_t gCurrentCodeType;
 
 extern VfoState_t     VfoState[2];
 
-#ifdef ENABLE_APRS_TX_TEST
+#if defined(ENABLE_RS41_TX) || defined(ENABLE_RS41_TX_TEST) || defined(ENABLE_APRS_TX_TEST)
     // Set around RADIO_PrepareTX() by a sender that has power levels without the power
     // amplifier: it stays off, and the sender turns it on itself if its level needs it.
     #define TX_AMPLIFIER_LATER

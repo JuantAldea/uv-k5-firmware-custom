@@ -29,6 +29,9 @@
 #ifdef ENABLE_APRS_TX_TEST
     #include "app/aprs_tx_test.h"
 #endif
+#ifdef ENABLE_RS41_TX_SERIAL
+    #include "app/rs41_serial.h"
+#endif
 #include "board.h"
 #include "bsp/dp32g030/dma.h"
 #include "bsp/dp32g030/gpio.h"
@@ -839,6 +842,44 @@ static void CMD_0A03_Screen(void)
 }
 #endif  // ENABLE_UART_RC
 
+#ifdef ENABLE_RS41_TX_SERIAL
+// 0x0720: half a frame to send. Data = { uint8_t Half; uint8_t Pad; 160 bytes }.
+// 0x0722: PTT and power. Data = { uint8_t On; uint8_t Power }.
+// Both answer with ID + 1: { uint8_t Result; uint8_t Waiting; uint8_t Pad[2] }, see
+// app/rs41_serial.h; Waiting: there is a frame that hasn't gone out yet.
+static void CMD_RS41(const uint8_t *pBuffer, uint16_t ID, uint16_t Size)
+{
+    struct {
+        Header_t Header;
+        uint8_t  Result, Waiting, Pad[2];
+    } Reply = {.Header = {.ID = ID + 1u, .Size = 4}};
+    const uint8_t *pData = pBuffer + sizeof(Header_t);
+
+    if (ID == 0x0724) {
+        struct {
+            Header_t Header;
+            uint8_t  Result, Pad[3];
+            uint32_t Frequency;
+        } Tuned = {.Header = {.ID = ID + 1u, .Size = 8}};
+        if (Size != sizeof(Tuned.Frequency))
+            return;
+        memcpy(&Tuned.Frequency, pData, sizeof(Tuned.Frequency));
+        Tuned.Result = RS41_SerialTune(&Tuned.Frequency);
+        SendReply(&Tuned, sizeof(Tuned));
+        return;
+    }
+
+    if (ID == 0x0722)
+        Reply.Result = RS41_SerialPtt(pData[0], pData[1]);
+    else if (Size == 2u + RS41_SERIAL_HALF)
+        Reply.Result = RS41_SerialHalf(pData[0], pData + 2);
+    else
+        return;
+    Reply.Waiting = RS41_SerialFrame() != NULL;
+    SendReply(&Reply, sizeof(Reply));
+}
+#endif
+
 #ifdef ENABLE_APRS_TX_TEST
 // 0x0740: the APRS test screen, answered with 0x0741: see app/aprs_tx_test.h. The
 // reply has a CRC of its own, since this protocol's replies have none and the PC
@@ -936,6 +977,14 @@ void UART_HandleCommand(void)
 #ifdef ENABLE_APRS_TX_TEST
         case 0x0740:
             CMD_APRS_Test(UART_Command.Buffer, UART_Command.Header.Size);
+            break;
+#endif
+
+#ifdef ENABLE_RS41_TX_SERIAL
+        case 0x0720:
+        case 0x0722:
+        case 0x0724:
+            CMD_RS41(UART_Command.Buffer, UART_Command.Header.ID, UART_Command.Header.Size);
             break;
 #endif
 

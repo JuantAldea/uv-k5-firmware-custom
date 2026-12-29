@@ -10,7 +10,7 @@
 //
 // Build/run:
 //   cc -Wall -o /tmp/rs41_test utils/rs41_test.c app/rs41.c -lm && /tmp/rs41_test
-// and again with -DENABLE_RS41_REPAIR
+// and again with -DENABLE_RS41_REPAIR -DENABLE_RS41_TX
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -357,6 +357,42 @@ static void test_repair(void)
     CHECK(mixed == 0, "halves of two sondes: never one's ID with the other's position (got %d)", mixed);
 }
 
+#ifdef ENABLE_RS41_TX
+// The frames the radio sends: through the decoder, and against the check bytes
+// worked out here.
+static void test_sender(void)
+{
+    static const uint16_t T[] = {1, 2, 600, 3600};
+    for (unsigned k = 0; k < sizeof(T) / sizeof(T[0]); k++) {
+        RS41_TxData_t tx;
+        uint8_t onair[RS41_FRAME_LEN], again[RS41_FRAME_LEN];
+        memcpy(tx.id, "TEST00K5", 8);
+        RS41_TxFlight(&tx, T[k]);
+        RS41_BuildFrame(onair, &tx);
+        memcpy(again, onair, sizeof(again));
+        memset(again + 8, 0, 48);
+        add_check_bytes(again);
+        CHECK(memcmp(onair, again, sizeof(again)) == 0, "second %u: check bytes", T[k]);
+
+        RS41_Decoder_t dec;
+        RS41_Init(&dec);
+        decode(&dec, onair, 100, 0, false, 0);
+        const RS41_Data_t *d = &dec.data;
+        // Straight on for t seconds, over a round earth
+        const double t = T[k], east = 12 * t * sin(M_PI / 3), north = 12 * t * cos(M_PI / 3), up = 1000 + 5 * t;
+        const double lat = 45 + north / 111132, lon = -93 + east / (111320 * cos(M_PI / 4));
+        const double slack = t < 1000 ? 0.0003 : 0.005;
+        CHECK(d->valid && d->has_pos && strcmp(d->sonde_id, "TEST00K5") == 0 && d->frame_nr == T[k] && d->batt_mv == 3000,
+              "  ID %s, frame %u", d->sonde_id, d->frame_nr);
+        CHECK(fabs(d->lat_1e6 / 1e6 - lat) < slack && fabs(d->lon_1e6 / 1e6 - lon) < slack && fabs(d->alt_cm / 100.0 - up) < (t < 1000 ? 15 : 200),
+              "  at %.4f %.4f %.0f m, expected %.4f %.4f %.0f m", d->lat_1e6 / 1e6, d->lon_1e6 / 1e6, d->alt_cm / 100.0, lat, lon, up);
+        CHECK(abs(d->vH_cm - 1200) < 25 && abs(d->vV_cm - 500) < 25 && abs(d->heading - 600) < 10 && d->numSV == 9,
+              "  %.2f m/s to %.1f degrees, climbing %.2f m/s", d->vH_cm / 100.0, d->heading / 10.0, d->vV_cm / 100.0);
+        CHECK(d->gps_week == 2451 && d->gps_tow_ms == (43200u + T[k]) * 1000u, "  GPS time");
+    }
+}
+#endif
+
 int main(void)
 {
     const char *sonde_id = "TEST0001";
@@ -416,6 +452,11 @@ int main(void)
 
     printf("\n--- repair ---\n");
     test_repair();
+
+#ifdef ENABLE_RS41_TX
+    printf("\n--- sending ---\n");
+    test_sender();
+#endif
 
     printf("\n--- whose position ---\n");
     test_owner();

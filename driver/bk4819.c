@@ -23,6 +23,7 @@
 #include "../bsp/dp32g030/gpio.h"
 #include "../bsp/dp32g030/portcon.h"
 
+#include "ARMCM0.h"
 #include "bk4819.h"
 #include "gpio.h"
 #include "system.h"
@@ -1661,6 +1662,222 @@ void BK4819_SendFSKData(uint16_t *pData)
 
     BK4819_ResetFSK();
 }
+
+#ifdef ENABLE_RS41_TX
+// Ways to send an RS41 frame (4800 baud, 2.4 kHz either way) on a
+// carrier RADIO_PrepareTX() has already keyed.
+extern volatile uint32_t gGlobalSysTickCounter;   // scheduler.c, 10 ms
+
+// RS41 has a 40-byte preamble, 0101... on the air.
+#define RS41_TX_PREAMBLE_BITS 320u
+#define RS41_TX_BITS          (RS41_TX_PREAMBLE_BITS + 320u * 8u)
+
+// Plan A: the chip's FSK modem, at twice the baud rate the manual documents. An
+// rdzTTGOSonde decoded it at every gain from 48 to 112, not inverted (2026-12-29).
+static uint16_t RS41_TxModem(const uint8_t frame[320], const RS41_TxTrial_t *t)
+{
+    // The modem makes 16 bytes of the preamble and 4 more pass as its sync
+    // word; the rest goes in with the data.
+    const uint16_t lead  = 20;
+    const uint16_t words = (lead + 320u) / 2u;
+
+    BK4819_WriteRegister(BK4819_REG_70, (1u << 7) | (t->gain & 0x7Fu));
+    BK4819_WriteRegister(BK4819_REG_72, 49557);   // 4800 * 10.32444
+    BK4819_WriteRegister(BK4819_REG_58,
+        (0u << 13) |                              // TX mode: plain FSK
+        (3u <<  6) |                              // FSK enable
+        (2u <<  4) |                              // preamble 0x55
+        (1u <<  0));                              // FSK enable
+    BK4819_WriteRegister(BK4819_REG_5A, 0x5555);
+    BK4819_WriteRegister(BK4819_REG_5B, 0x5555);
+    BK4819_WriteRegister(BK4819_REG_5C, 0xAA30);  // modem's own CRC off
+    BK4819_WriteRegister(BK4819_REG_5D,
+        (uint16_t)(((words * 2u - 1u) & 0xFFu) << 8) | (uint16_t)(((words * 2u - 1u) >> 8) << 5));
+
+    const uint16_t ctrl = (15u << 4) | (1u << 3) | (t->invert ? (1u << 9) : 0u);  // 16-byte preamble, 4-byte sync
+    BK4819_WriteRegister(BK4819_REG_3F, BK4819_REG_3F_FSK_TX_FINISHED);
+    BK4819_WriteRegister(BK4819_REG_59, 0x8000u | ctrl);  // clear TX FIFO
+    BK4819_WriteRegister(BK4819_REG_59, ctrl);
+    BK4819_WriteRegister(BK4819_REG_02, 0);
+
+    uint32_t sent = 0;   // when it started, in 10 ms
+    uint16_t ms   = 0;
+
+    for (uint16_t w = 0; w < words; w++) {
+        if (w == 128u) {
+            // FIFO full: send, and top it up once 60-odd words have gone.
+            BK4819_WriteRegister(BK4819_REG_59, 0x0800u | ctrl);
+            sent = gGlobalSysTickCounter;
+            SYSTEM_DelayMs(250);
+        }
+        uint16_t word = 0;
+        for (uint8_t b = 0; b < 2; b++) {
+            const uint16_t i = w * 2u + b;
+            uint8_t v = 0xAA;                     // lowest bit first: 0101...
+            if (i >= lead)
+                v = frame[i - lead];
+            // The modem sends the highest bit first, RS41 the lowest.
+            uint8_t r = 0;
+            for (uint8_t n = 0; n < 8; n++, v >>= 1)
+                r = (uint8_t)((r << 1) | (v & 1u));
+            word |= (uint16_t)r << (b * 8u);
+        }
+        BK4819_WriteRegister(BK4819_REG_5F, word);
+    }
+
+    while (gGlobalSysTickCounter - sent < 150u) {   // 1.5 s at most
+        if (BK4819_ReadRegister(BK4819_REG_0C) & 1u) {
+            ms = (uint16_t)((gGlobalSysTickCounter - sent) * 10u);
+            break;
+        }
+        SYSTEM_DelayMs(1);
+    }
+
+    BK4819_WriteRegister(BK4819_REG_3F, 0);
+    BK4819_WriteRegister(BK4819_REG_02, 0);
+    BK4819_WriteRegister(BK4819_REG_59, ctrl);
+    BK4819_WriteRegister(BK4819_REG_70, 0);
+    BK4819_WriteRegister(BK4819_REG_58, 0);
+    return ms;
+}
+
+#ifdef ENABLE_RS41_TX_TEST
+// BK4819_WriteRegister() waits 1 us around every clock edge, about 100 us in
+// all. Plan B needs up to three writes in a bit of 208 us. The chip takes 8 MHz.
+static void RS41_TxFastWrite(uint8_t reg, uint16_t data)
+{
+    const uint32_t scn  = 1u << GPIOC_PIN_BK4819_SCN;
+    const uint32_t scl  = 1u << GPIOC_PIN_BK4819_SCL;
+    const uint32_t sda  = 1u << GPIOC_PIN_BK4819_SDA;
+    const uint32_t idle = GPIOC->DATA & ~(scn | scl | sda);
+    uint32_t       bits = ((uint32_t)reg << 24) | ((uint32_t)data << 8);
+
+    GPIOC->DATA = idle | scn;
+    GPIOC->DATA = idle;
+    for (uint8_t i = 0; i < 24; i++, bits <<= 1) {
+        const uint32_t out = (bits & 0x80000000u) ? (idle | sda) : idle;
+        if (i == 8)
+            SYSTICK_DelayUs(1);          // the chip wants a pause after the address
+        GPIOC->DATA = out;
+        __asm volatile ("nop\nnop");
+        GPIOC->DATA = out | scl;
+        __asm volatile ("nop\nnop");
+        GPIOC->DATA = out;
+    }
+    __asm volatile ("nop\nnop");
+    GPIOC->DATA = idle | scn;
+    GPIOC->DATA = idle | scn | scl | sda;
+}
+
+// A new frequency counts once VCO calibration (REG_30<15>) goes off and on.
+static void RS41_TxTune(uint32_t frequency)
+{
+    const uint16_t power = BK4819_ReadRegister(BK4819_REG_30);
+    BK4819_SetFrequency(frequency);
+    BK4819_WriteRegister(BK4819_REG_30, power & ~(1u << 15));
+    BK4819_WriteRegister(BK4819_REG_30, power | (1u << 15));
+    SYSTEM_DelayMs(10);
+}
+
+// Plan B: the processor moves the carrier itself, once a bit.
+static uint16_t RS41_TxStepped(const uint8_t frame[320], const RS41_TxTrial_t *t, uint32_t frequency)
+{
+    const uint32_t bit_ticks = 48000000u / 4800u;
+    const uint32_t period    = SysTick->LOAD + 1u;
+    const uint16_t power     = BK4819_ReadRegister(BK4819_REG_30);
+    const bool     retune    = (t->method == RS41_TX_RETUNE || t->method == RS41_TX_RETUNE_LATCH);
+    uint8_t        reg       = BK4819_REG_40;
+    uint16_t       value[2]  = {0x3000u | t->low, 0x3000u | t->high};
+
+    if (retune) {
+        // 10 Hz units. REG_39, the high half, stays as it is, so the two
+        // frequencies must not straddle a multiple of 655.36 kHz.
+        reg      = BK4819_REG_38;
+        value[0] = (uint16_t)(frequency - 240u);
+        value[1] = (uint16_t)(frequency + 240u);
+    } else {
+        // Hiram's way (github.com/RAD950-Mode/hiram) to hold a BK4829 off its
+        // frequency: a DCS code of all ones is a constant level, and REG_40
+        // scales it. No retuning, so the carrier's phase never jumps.
+        const uint16_t plus  = 0xA000u | (t->gain & 0x7Fu);
+        const uint16_t minus = 0x8000u | (t->gain & 0x7Fu);
+
+        BK4819_WriteRegister(BK4819_REG_40, value[0]);
+        BK4819_WriteRegister(BK4819_REG_07, 0x0AD7);   // 134.4 Hz DCS bit clock
+        BK4819_WriteRegister(BK4819_REG_08, 0x0FFF);   // code, low 12 bits
+        BK4819_WriteRegister(BK4819_REG_08, 0x87FF);   // code, the rest
+        BK4819_WriteRegister(BK4819_REG_51, t->invert ? minus : plus);
+        if (t->method == RS41_TX_SUBTONE_FLIP) {
+            // Fixed deviation; the code's sign carries the bit.
+            reg      = BK4819_REG_51;
+            value[0] = t->invert ? plus : minus;
+            value[1] = t->invert ? minus : plus;
+        }
+        RS41_TxTune(frequency - t->centre);
+    }
+
+    const uint32_t started = gGlobalSysTickCounter;
+    uint32_t       mark    = SysTick->VAL;             // counts down
+
+    for (uint16_t i = 0; i < RS41_TX_BITS; i++) {
+        uint8_t bit = i & 1u;
+        if (i >= RS41_TX_PREAMBLE_BITS) {              // lowest bit first
+            const uint16_t n = i - RS41_TX_PREAMBLE_BITS;
+            bit = (frame[n >> 3] >> (n & 7u)) & 1u;
+        }
+
+        RS41_TxFastWrite(reg, value[bit]);
+        if (t->method == RS41_TX_RETUNE_LATCH) {
+            RS41_TxFastWrite(BK4819_REG_30, power & ~(1u << 15));
+            RS41_TxFastWrite(BK4819_REG_30, power | (1u << 15));
+        }
+
+        for (;;) {
+            const uint32_t now = SysTick->VAL;
+            if ((mark >= now ? mark - now : mark + period - now) >= bit_ticks)
+                break;
+        }
+        mark = (mark >= bit_ticks) ? mark - bit_ticks : mark + period - bit_ticks;
+    }
+
+    const uint16_t ms = (uint16_t)((gGlobalSysTickCounter - started) * 10u);
+
+    BK4819_WriteRegister(BK4819_REG_51, 0);
+    RS41_TxTune(frequency);
+    return ms;
+}
+
+#endif // ENABLE_RS41_TX_TEST
+
+uint16_t BK4819_TransmitRS41(const uint8_t frame[320], const RS41_TxTrial_t *t, uint32_t frequency)
+{
+    const uint16_t css_val  = BK4819_ReadRegister(BK4819_REG_51);
+    const uint16_t dev_val  = BK4819_ReadRegister(BK4819_REG_40);
+    const uint16_t filt_val = BK4819_ReadRegister(BK4819_REG_2B);
+    const uint16_t mic_val  = BK4819_ReadRegister(BK4819_REG_7D);
+
+    BK4819_WriteRegister(BK4819_REG_51, 0);                            // CTCSS/CDCSS off
+    BK4819_WriteRegister(BK4819_REG_40, (dev_val & 0xF000u) | 1200u);  // as APRS: gain 96 is about 3 kHz
+    // Pre-emphasis would turn every bit edge into a spike and the 300 Hz
+    // high-pass would tilt every run of equal bits. Both off.
+    BK4819_WriteRegister(BK4819_REG_2B, (1u << 2) | (1u << 0));
+    BK4819_WriteRegister(BK4819_REG_7D, mic_val & ~0x1Fu);             // microphone gain 0
+
+#ifdef ENABLE_RS41_TX_TEST
+    const uint16_t ms = (t->method == RS41_TX_MODEM) ? RS41_TxModem(frame, t)
+                                                     : RS41_TxStepped(frame, t, frequency);
+#else
+    (void)frequency;
+    const uint16_t ms = RS41_TxModem(frame, t);
+#endif
+
+    BK4819_WriteRegister(BK4819_REG_40, dev_val);
+    BK4819_WriteRegister(BK4819_REG_2B, filt_val);
+    BK4819_WriteRegister(BK4819_REG_7D, mic_val);
+    BK4819_WriteRegister(BK4819_REG_51, css_val);
+    return ms;
+}
+#endif // ENABLE_RS41_TX
 
 void BK4819_PrepareFSKReceive(void)
 {
