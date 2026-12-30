@@ -41,13 +41,27 @@ ENABLE_REDUCE_LOW_MID_TX_POWER  ?= 0
 ENABLE_BYP_RAW_DEMODULATORS     ?= 0
 ENABLE_BLMIN_TMP_OFF            ?= 0
 ENABLE_SCAN_RANGES              ?= 1
+
+# ---- APRS ----
+# Four features, each on (1) or off (0) by itself:
+#
+#   ENABLE_APRS_TX      send APRS: beacons, and messages (ENABLE_APRS_MSG)
+#   ENABLE_APRS_RX      receive APRS: decode and show it, and acknowledge messages
+#   ENABLE_APRS_TX_PC   a PC sends APRS packets, over the cable: utils/aprs_pc.py
+#   ENABLE_APRS_RX_PC   a PC gets the received APRS packets: utils/aprs_pc.py
+#
+# A feature turns on what it can't do without: each _PC needs the one it is named
+# after. `make features` shows what a command line gives, without building it.
+# ENABLE_APRS=0 leaves out all of them.
 ENABLE_APRS                     ?= 1
-# Receive, decode and display other stations' APRS packets, and acknowledge numbered
-# messages to us. 3.5 KB. Sending works without it.
-ENABLE_APRS_RX                  ?= 1
-# Write and send a free-text APRS message ("MsgTo"/"Msg"/"Send" in the menu), and
-# show the last one received again ("RdMsg"). 0.8 KB.
-ENABLE_APRS_MSG                 ?= 1
+ENABLE_APRS_TX                  ?= $(ENABLE_APRS)
+ENABLE_APRS_RX                  ?= $(ENABLE_APRS)
+ENABLE_APRS_TX_PC               ?= $(if $(filter 1,$(ENABLE_UART)),$(ENABLE_APRS_TX),0)
+ENABLE_APRS_RX_PC               ?= $(if $(filter 1,$(ENABLE_UART)),$(ENABLE_APRS_RX),0)
+
+# Compose and send a free-text APRS message ("MsgTo"/"Msg"/"Send" in the menu), and
+# show the last one received again ("RdMsg"). 0.8 KB. Needs ENABLE_APRS_TX.
+ENABLE_APRS_MSG                 ?= $(ENABLE_APRS_TX)
 # Fill-in digipeater. OFF for shipped images on purpose: it adds traffic to a shared
 # channel. (Until 2026-12-30 the radio sent 1200/1800 Hz, which hardware TNCs don't
 # decode; now it sends the real 1200/2200 Hz. The digipeater wasn't tried since.)
@@ -94,11 +108,34 @@ APRS_BENCH_POWER                ?= 0
 ENABLE_APRS_TX_TEST             ?= 0
 APRS_TX_TEST_FREQUENCY          ?= 14490000
 ifeq ($(ENABLE_APRS_TX_TEST),1)
-    ENABLE_APRS := 1
+    ENABLE_APRS_TX := 1
     ENABLE_APRS_RX := 0
     ENABLE_APRS_MSG := 0
+    ENABLE_APRS_TX_PC := 0
+    ENABLE_APRS_RX_PC := 0
     ENABLE_UART_RC := 0
 endif
+
+# $(call needs,A,B): with A on, B is turned on too, unless the command line has it off
+define needs
+ifeq ($$($(1)),1)
+    $(2) := 1
+ifneq ($$($(2)),1)
+$$(error $(1)=1 needs $(2)=1)
+endif
+endif
+endef
+$(eval $(call needs,ENABLE_APRS_TX_PC,ENABLE_APRS_TX))
+$(eval $(call needs,ENABLE_APRS_TX_PC,ENABLE_UART))
+$(eval $(call needs,ENABLE_APRS_RX_PC,ENABLE_APRS_RX))
+$(eval $(call needs,ENABLE_APRS_RX_PC,ENABLE_UART))
+$(eval $(call needs,ENABLE_APRS_MSG,ENABLE_APRS_TX))
+$(eval $(call needs,ENABLE_APRS_DIGI,ENABLE_APRS_TX))
+$(eval $(call needs,ENABLE_APRS_DIGI,ENABLE_APRS_RX))
+
+# Any of APRS
+APRS_ANY := $(if $(filter 1,$(ENABLE_APRS_TX) $(ENABLE_APRS_RX)),1,0)
+
 ifeq ($(ENABLE_AMATEUR_BAND_ONLY),1)
     # The amateur image is 76 bytes short of holding the RdMsg message slot
     # (issue #3) next to AM_FIX, and AM_FIX earns its keep on a radio that can
@@ -248,9 +285,12 @@ endif
 ifeq ($(ENABLE_AM_FIX), 1)
 	OBJS += am_fix.o
 endif
-ifeq ($(ENABLE_APRS),1)
-	OBJS += app/aprs_minimal.o app/aprs_tones.o
+ifeq ($(APRS_ANY),1)
+	OBJS += app/aprs_minimal.o
 	OBJS += driver/crc.o
+endif
+ifeq ($(ENABLE_APRS_TX),1)
+	OBJS += app/aprs_tones.o
 endif
 ifeq ($(ENABLE_APRS_TX_TEST),1)
 	OBJS += app/aprs_tx_test.o
@@ -469,8 +509,17 @@ endif
 ifeq ($(ENABLE_AM_FIX),1)
 	CFLAGS  += -DENABLE_AM_FIX
 endif
-ifeq ($(ENABLE_APRS),1)
+ifeq ($(APRS_ANY),1)
 	CFLAGS  += -DENABLE_APRS
+endif
+ifeq ($(ENABLE_APRS_TX),1)
+	CFLAGS  += -DENABLE_APRS_TX
+endif
+ifeq ($(ENABLE_APRS_TX_PC),1)
+	CFLAGS  += -DENABLE_APRS_TX_PC
+endif
+ifeq ($(ENABLE_APRS_RX_PC),1)
+	CFLAGS  += -DENABLE_APRS_RX_PC
 endif
 ifeq ($(ENABLE_APRS_RX),1)
 	CFLAGS  += -DENABLE_APRS_RX
@@ -699,6 +748,12 @@ bsp/dp32g030/%.h: hardware/dp32g030/%.def
 .FORCE:
 
 -include $(DEPS)
+
+# What a command line gives: make features ENABLE_APRS_TX=0 ...
+FEATURES = APRS_TX APRS_RX APRS_TX_PC APRS_RX_PC
+.PHONY: features
+features:
+	@$(foreach f,$(FEATURES),echo "ENABLE_$(f) = $(ENABLE_$(f))";)
 
 clean:
 	$(RM) $(call FixPath, $(TARGET).bin $(TARGET).packed.bin $(TARGET) $(OBJS) $(DEPS) app/aprs_tx_test.o app/aprs_tx_test.d)

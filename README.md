@@ -92,6 +92,25 @@ The full register recipe, frame format and decoder details are documented in
 binary that is too large for the 60 KB flash). On macOS, `brew install
 arm-none-eabi-gcc` works.
 
+### APRS: four features, four switches
+
+| Switch | What it adds | From a PC |
+|---|---|---|
+| `ENABLE_APRS_TX` | send APRS: beacons and messages | |
+| `ENABLE_APRS_RX` | receive APRS: decode, show, acknowledge | |
+| `ENABLE_APRS_TX_PC` | a PC sends APRS packets | `utils/aprs_pc.py` |
+| `ENABLE_APRS_RX_PC` | a PC gets the received packets, parsed | `utils/aprs_pc.py` |
+
+Each is `1` or `0`. One that needs another turns it on, and each `_PC` comes along
+with its feature unless you set it to `0`. `make features ENABLE_...` shows what a
+command line gives, without building it.
+
+A PC gets the received packets parsed, one JSON object a line with `--json`:
+
+```bash
+python3 utils/aprs_pc.py /dev/ttyUSB0 monitor --json
+```
+
 ```bash
 make                     # APRS edition — this is the default build
 make ENABLE_APRS=0       # plain radio, no APRS
@@ -105,7 +124,7 @@ Key flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `ENABLE_APRS` | `1` | The whole APRS suite. |
+| `ENABLE_APRS` | `1` | `0` leaves out all of APRS. |
 | `ENABLE_AMATEUR_BAND_ONLY` | `1` | Restrict VFO/TX to amateur allocations. Set `=0` to remove. |
 
 Output files: `f4hwn` (ELF), `f4hwn.bin` (raw — this is what the flasher
@@ -155,8 +174,9 @@ Under `utils/`:
 
 - **`aprs-location.html`** — phone GPS → 15-digit location code and text-field encoder.
 - **`aprs-web-beacon.html`** — beacon a live GPS fix over USB from a browser.
-- **`aprs_pc.py`** — send a beacon/message and monitor decoded traffic from a PC:
-  `aprs_pc.py <port> msg <DEST> <text>` / `beacon` / `monitor`.
+- **`aprs_pc.py`** — APRS from a PC. `monitor` parses what the radio receives
+  (`--json` for other programs), `status` and `listen on|off` control the receiver;
+  `beacon`, `position`, `msg` and `raw` send. `--help` tells more.
 - **`k5flash.py`** — the flasher described above.
 - **`eeprom_tool.py`** — full EEPROM backup / probe / settings wipe (calibration preserved).
 - **`aprs_hdlc_test.c`** — host-side copy of the encoder and decoders, checked
@@ -168,7 +188,7 @@ Under `utils/`:
   numbered test packets ([docs/APRS.md](docs/APRS.md)).
 - **`aprs_tones_test.c`** — checks the timing of `app/aprs_tones.c`, which sends the
   1200/2200 Hz tones ([docs/APRS.md](docs/APRS.md)).
-- **`k5link.py`** — the programming cable, for these scripts.
+- **`k5link.py`** — the cable and the packet parser that these share.
 
 ## Documentation
 

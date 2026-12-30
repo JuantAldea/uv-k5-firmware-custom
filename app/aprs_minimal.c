@@ -18,7 +18,9 @@
 #include <stdint.h>
 
 #include "aprs_minimal.h"
+#ifdef ENABLE_APRS_TX
 #include "aprs_tones.h"
+#endif
 #include "app.h"
 #include "../audio.h"
 #include "../functions.h"
@@ -41,6 +43,9 @@
 extern volatile uint32_t gGlobalSysTickCounter;
 extern void SETTINGS_SaveAPRS(void);
 extern bool gIsInSubMenu;   // ui/menu.h - true while a menu field is open
+
+#define HDLC_BUF_SIZE    240u  // TX: encoded bitstream; RX: raw capture (shared, never simultaneous)
+static uint8_t gHdlcBuf[HDLC_BUF_SIZE];
 
 // CRC-16 for AX.25 - minimal calculation (no lookup table to save space)
 static uint16_t APRS_CalculateCRC(const uint8_t *data, uint16_t length)
@@ -65,6 +70,7 @@ static uint16_t AX25_CalculateFCS(const uint8_t *data, uint16_t length)
     return (uint16_t)(~APRS_CalculateCRC(data, length));
 }
 
+#ifdef ENABLE_APRS_TX
 static void AX25_EncodeAddress(const char *callsign, uint8_t ssid, bool last, uint8_t out7[7])
 {
     bool end = false;
@@ -88,7 +94,6 @@ static void AX25_EncodeAddress(const char *callsign, uint8_t ssid, bool last, ui
 // an RT-950 PRO decoded none of those packets and all of these.
 // ---------------------------------------------------------------------------
 
-#define HDLC_BUF_SIZE    240u  // TX: encoded bitstream; RX: raw capture (shared, never simultaneous)
 #define HDLC_LEAD_FLAGS  32u   // ~213 ms of 0x7E preamble
 #define HDLC_TAIL_FLAGS  3u
 
@@ -125,8 +130,6 @@ static void HDLC_PutByte(hdlc_writer_t *w, uint8_t b, bool stuff)
         }
     }
 }
-
-static uint8_t gHdlcBuf[HDLC_BUF_SIZE];
 
 // The frame as line levels in gHdlcBuf. Returns the number of bits.
 static uint16_t APRS_EncodeLine(const uint8_t *frame, uint16_t frame_len)
@@ -268,20 +271,32 @@ static void APRS_KeyUp(void)
 #endif
 }
 
-static void APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
+static bool gTookRadio;
+
+bool APRS_TookRadio(void)
+{
+    const bool took = gTookRadio;
+    gTookRadio = false;
+    return took;
+}
+
+// False if the radio refused to transmit
+static bool APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
 {
     const uint16_t bits = APRS_EncodeLine(frame, frame_len);
 
+    gTookRadio = true;
     APRS_KeyUp();
-    if (gCurrentFunction != FUNCTION_TRANSMIT) {
-        return;
-    }
+    if (gCurrentFunction != FUNCTION_TRANSMIT)
+        return false;
 
     APRS_SendLine(bits, APRS_TONES_LEVEL, SYSTEM_ClockHz());
 
     APP_EndTransmission();
     FUNCTION_Select(FUNCTION_FOREGROUND);
+    return true;
 }
+#endif // ENABLE_APRS_TX
 
 // Message compose fields (edited via the menu, RAM only). gAPRS_MsgTo and
 // gAPRS_MsgDirty are shared with RX's ack handling below (it sets the reply
@@ -301,7 +316,7 @@ char gAPRS_MsgText[31];
 #ifdef ENABLE_APRS_MSG
 static uint8_t gAPRS_MsgSeq;
 #endif
-#ifdef ENABLE_APRS_RX
+#if defined(ENABLE_APRS_RX) && defined(ENABLE_APRS_TX)
 static char    gAPRS_AckTo[10];
 static char    gAPRS_AckSeq[APRS_ACK_SEQ_MAX + 1];
 static bool    gAPRS_AckPending;
@@ -328,6 +343,7 @@ bool APRS_Configured(void)
 // no longer hands out APZ*, which was only ever a stopgap.
 #define APRS_TOCALL "APOVK5"
 
+#ifdef ENABLE_APRS_TX
 static uint16_t APRS_BuildHeader(uint8_t *frame)
 {
     // <tocall>,WIDE1-1,WIDE2-1 path, source callsign/SSID from the menu settings.
@@ -350,12 +366,12 @@ static uint16_t APRS_BuildHeader(uint8_t *frame)
     return idx;
 }
 
-static void APRS_TxFrame(uint8_t *frame, uint16_t idx)
+static bool APRS_TxFrame(uint8_t *frame, uint16_t idx)
 {
     const uint16_t fcs = AX25_CalculateFCS(frame, idx);
     frame[idx++] = (uint8_t)(fcs & 0xFF);
     frame[idx++] = (uint8_t)((fcs >> 8) & 0xFF);
-    APRS_TransmitBell202(frame, idx);
+    return APRS_TransmitBell202(frame, idx);
 }
 
 static uint16_t APRS_PosDigits(uint8_t *out, uint32_t v, uint8_t deg3)
@@ -376,7 +392,7 @@ static uint16_t APRS_PosDigits(uint8_t *out, uint32_t v, uint8_t deg3)
     return n;
 }
 
-static void APRS_TransmitBeaconCoords(int32_t lat_udeg, int32_t lon_udeg)
+static bool APRS_TransmitBeaconCoords(int32_t lat_udeg, int32_t lon_udeg)
 {
     // Build "!DDMM.mmN/DDDMM.mmE>comment" for the given coordinates.
     uint8_t frame[7 * 4 + 2 + 21 + 31 + 2];
@@ -400,14 +416,9 @@ static void APRS_TransmitBeaconCoords(int32_t lat_udeg, int32_t lon_udeg)
     for (uint8_t i = 0; i < 31 && gEeprom.APRS_COMMENT[i]; i++)
         frame[idx++] = (uint8_t)gEeprom.APRS_COMMENT[i];
 
-    APRS_TxFrame(frame, idx);
+    return APRS_TxFrame(frame, idx);
 }
-
-static void APRS_TransmitBeacon(void)
-{
-    // Position and comment come from the menu settings (Loc / Cmnt).
-    APRS_TransmitBeaconCoords(gEeprom.APRS_LATITUDE, gEeprom.APRS_LONGITUDE);
-}
+#endif // ENABLE_APRS_TX
 
 // ---------------------------------------------------------------------------
 // APRS RX (listen mode, enabled by the "APRS" menu item).
@@ -440,6 +451,10 @@ static bool     gRxCapturing;
 static uint8_t  gRxStuckTicks;
 static uint16_t gRxCount;
 static uint8_t  gRxFrame[80];
+#ifdef ENABLE_APRS_RX_PC
+static uint16_t gRxCaptures;        // times the modem thought a packet began, noise too
+static uint16_t gRxDecoded;         // and those that were one
+#endif
 #endif
 
 #define APRS_RX_IRQ_MASK (BK4819_REG_02_FSK_RX_FINISHED | \
@@ -784,11 +799,11 @@ static char *APRS_FmtDistance(char *p, uint32_t metres)
 #endif // ENABLE_APRS_RX
 
 // Push a decoded packet out the UART as a plain "APRS:<text>\r\n" line so a PC
-// can monitor traffic (see utils/aprs_pc.py). No-op if UART is disabled.
+// can monitor traffic (see utils/aprs_pc.py).
 #ifdef ENABLE_APRS_RX
 static void APRS_EmitMonitor(void)
 {
-#ifdef ENABLE_UART
+#ifdef ENABLE_APRS_RX_PC
     UART_Send("APRS:", 5);
     UART_Send(gAPRS_RxDisplay, (uint32_t)strlen(gAPRS_RxDisplay));
     UART_Send("\r\n", 2);
@@ -799,9 +814,9 @@ static void APRS_EmitMonitor(void)
 // stripped) out the UART as "APRSRAW:<hex>\r\n". A PC/web client decodes it
 // into the TNC2 monitor line + parsed details. Emitted for every valid frame,
 // even ones the radio's own display suppresses, so it doubles as a monitor.
+#ifdef ENABLE_APRS_RX_PC
 static void APRS_EmitRaw(const uint8_t *frame, uint16_t len)
 {
-#ifdef ENABLE_UART
     // Size inferred (17, with the NUL) rather than hardcoded [16]: the array
     // is only ever indexed, never treated as a C string, but newer GCC flags
     // a fixed [16] here anyway (the NUL would be silently dropped).
@@ -818,8 +833,14 @@ static void APRS_EmitRaw(const uint8_t *frame, uint16_t len)
     UART_Send("APRSRAW:", 8);
     UART_Send(buf, o);
     UART_Send("\r\n", 2);
-#endif
 }
+
+void APRS_RxCounts(uint16_t *captures, uint16_t *decoded)
+{
+    *captures = gRxCaptures;
+    *decoded  = gRxDecoded;
+}
+#endif
 
 #endif // ENABLE_APRS_RX
 
@@ -835,7 +856,10 @@ void APRS_FormatLatLon(char *out)
 #ifdef ENABLE_APRS_RX
 static void APRS_ShowFrame(const uint8_t *frame, uint16_t len)
 {
+#ifdef ENABLE_APRS_RX_PC
+    gRxDecoded++;
     APRS_EmitRaw(frame, len);  // full raw frame to UART for PC/web decode
+#endif
 
     // find the last address field (bit0 of the SSID byte set)
     uint16_t a = 6;
@@ -902,12 +926,14 @@ static void APRS_ShowFrame(const uint8_t *frame, uint16_t len)
             // Reply target: the sender's full callsign-SSID, so the operator
             // only has to type the text (getting the SSID wrong here is the
             // usual reason the other station silently ignores the message).
+#ifdef ENABLE_APRS_TX
             uint8_t k = 0;
             for (; k < o && k < 9; k++)
                 gAPRS_AckTo[k] = gAPRS_RxDisplay[k];
             gAPRS_AckTo[k] = 0;
             memcpy(gAPRS_MsgTo, gAPRS_AckTo, (uint8_t)(k + 1));
             gAPRS_MsgDirty = true;   // a new target means a new line number
+#endif
         }
 
         // pop the overlay box; auto-times out, or any key dismisses it early
@@ -915,6 +941,7 @@ static void APRS_ShowFrame(const uint8_t *frame, uint16_t len)
         for (uint16_t i = 11; i < ilen && o < sizeof(gAPRS_RxDisplay) - 1; i++) {
             const char c = (char)ip[i];
             if (c == '{') {  // "{nn" line number: acknowledge it, don't display it
+#ifdef ENABLE_APRS_TX
                 if (!isack) {
                     uint8_t k = 0;
                     for (uint16_t j = i + 1; j < ilen && k < APRS_ACK_SEQ_MAX; j++)
@@ -922,6 +949,7 @@ static void APRS_ShowFrame(const uint8_t *frame, uint16_t len)
                     gAPRS_AckSeq[k]  = 0;
                     gAPRS_AckPending = (k > 0);
                 }
+#endif
                 break;
             }
             gAPRS_RxDisplay[o++] = (c >= 32 && c < 127) ? c : '.';
@@ -1145,6 +1173,9 @@ void APRS_HandleRxInterrupts(uint16_t interrupt_bits)
         return;
 
     if (interrupt_bits & BK4819_REG_02_FSK_RX_SYNC) {
+#ifdef ENABLE_APRS_RX_PC
+        gRxCaptures++;
+#endif
         gRxCapturing  = true;
         gRxStuckTicks = 0;
         gRxCount      = 0;
@@ -1360,31 +1391,35 @@ bool APRS_IsTransmitting(void)
     return (gAPRSState == APRS_STATE_TRANSMITTING);
 }
 
-// Transmit one position beacon (menu TX item and the auto-beacon timer).
-void APRS_TransmitNow(void)
+#ifdef ENABLE_APRS_TX
+// False if it can't be now. Not while anything else transmits either: a PC may ask at
+// any time, and the VFO may then be on a frequency that isn't APRS's.
+static bool APRS_TxBegin(void)
 {
-    if (gAPRSState != APRS_STATE_IDLE || !APRS_Configured())
-        return;
-
+    if (gAPRSState != APRS_STATE_IDLE || !APRS_Configured() || gCurrentFunction == FUNCTION_TRANSMIT)
+        return false;
     gAPRSState = APRS_STATE_TRANSMITTING;
-
     APRS_StopListening();  // TX reuses the tone generator and the capture buffer
-
-    APRS_TransmitBeacon();
-
-    gAPRSState = APRS_STATE_WAITING;  // APRS_Task re-arms RX afterwards
+    return true;
 }
 
 // Beacon a caller-supplied position (UART 0x0704 / live GPS from the web tool).
-void APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg)
+// Like the others below, true if it went out.
+bool APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg)
 {
-    if (gAPRSState != APRS_STATE_IDLE || !APRS_Configured())
-        return;
-    gAPRSState = APRS_STATE_TRANSMITTING;
-    APRS_StopListening();
-    APRS_TransmitBeaconCoords(lat_udeg, lon_udeg);
-    gAPRSState = APRS_STATE_WAITING;
+    if (!APRS_TxBegin())
+        return false;
+    const bool sent = APRS_TransmitBeaconCoords(lat_udeg, lon_udeg);
+    gAPRSState = APRS_STATE_WAITING;  // APRS_Task re-arms RX afterwards
+    return sent;
 }
+
+// One beacon with the position from the menu (menu BEACON and the automatic one).
+bool APRS_TransmitNow(void)
+{
+    return APRS_BeaconAt(gEeprom.APRS_LATITUDE, gEeprom.APRS_LONGITUDE);
+}
+#endif // ENABLE_APRS_TX
 
 #ifdef ENABLE_APRS_TX_TEST
 // A third party's position as an APRS Item, not a plain position beacon: this
@@ -1462,8 +1497,8 @@ uint16_t APRS_SendTestPacket(const char *comment, uint8_t level, uint32_t clock_
 // ":ADDRESSEE:text" - addressee is always padded to exactly 9 characters, as
 // every decoder (and the APRS spec) requires. Shared by the menu "Send" item
 // and the automatic acknowledgement, so it's needed whenever either exists.
-#if defined(ENABLE_APRS_MSG) || defined(ENABLE_APRS_RX)
-static void APRS_TxMessage(const char *to, const char *text)
+#if defined(ENABLE_APRS_TX) && (defined(ENABLE_APRS_MSG) || defined(ENABLE_APRS_RX))
+static bool APRS_TxMessage(const char *to, const char *text)
 {
     uint8_t frame[7 * 4 + 2 + 1 + 9 + 1 + APRS_MSG_MAX + 2];
     uint16_t idx = APRS_BuildHeader(frame);
@@ -1479,23 +1514,19 @@ static void APRS_TxMessage(const char *to, const char *text)
     frame[idx++] = ':';
     for (uint8_t i = 0; i < APRS_MSG_MAX && text[i]; i++)
         frame[idx++] = (uint8_t)text[i];
-    APRS_TxFrame(frame, idx);
+    return APRS_TxFrame(frame, idx);
 }
-#endif // ENABLE_APRS_MSG || ENABLE_APRS_RX
+#endif
 
 #ifdef ENABLE_APRS_MSG
 // Send the composed text message to gAPRS_MsgTo (menu "Send" item).
 // A "{nn" line number is appended so the receiving station acknowledges it -
 // Kenwood and most software only ack numbered messages, and that ack is our
 // only delivery confirmation.
-void APRS_SendMessage(void)
+bool APRS_SendMessage(void)
 {
-    if (gAPRSState != APRS_STATE_IDLE || !APRS_Configured() ||
-        gAPRS_MsgTo[0] == 0 || gAPRS_MsgText[0] == 0)
-        return;
-
-    gAPRSState = APRS_STATE_TRANSMITTING;
-    APRS_StopListening();
+    if (gAPRS_MsgTo[0] == 0 || gAPRS_MsgText[0] == 0 || !APRS_TxBegin())
+        return false;
 
     char text[APRS_MSG_MAX + 1];
     uint8_t k = 0;
@@ -1513,13 +1544,14 @@ void APRS_SendMessage(void)
     text[k++] = (char)('0' + gAPRS_MsgSeq / 10);
     text[k++] = (char)('0' + gAPRS_MsgSeq % 10);
     text[k]   = 0;
-    APRS_TxMessage(gAPRS_MsgTo, text);
+    const bool sent = APRS_TxMessage(gAPRS_MsgTo, text);
 
     gAPRSState = APRS_STATE_WAITING;
+    return sent;
 }
 #endif // ENABLE_APRS_MSG
 
-#ifdef ENABLE_APRS_RX
+#if defined(ENABLE_APRS_RX) && defined(ENABLE_APRS_TX)
 // Acknowledge a received numbered message: ":SENDER   :ackNN"
 static void APRS_SendAck(void)
 {
@@ -1530,12 +1562,12 @@ static void APRS_SendAck(void)
         text[k++] = gAPRS_AckSeq[i];
     text[k] = 0;
 
-    gAPRSState = APRS_STATE_TRANSMITTING;
-    APRS_StopListening();
-    APRS_TxMessage(gAPRS_AckTo, text);
-    gAPRSState = APRS_STATE_WAITING;
+    if (APRS_TxBegin()) {
+        APRS_TxMessage(gAPRS_AckTo, text);
+        gAPRSState = APRS_STATE_WAITING;
+    }
 }
-#endif // ENABLE_APRS_RX
+#endif
 
 // Main APRS task (called from the 500ms app loop while APRS is ON)
 void APRS_Task(void)
@@ -1563,7 +1595,7 @@ void APRS_Task(void)
             return;
         }
 #endif
-#ifdef ENABLE_APRS_RX
+#if defined(ENABLE_APRS_RX) && defined(ENABLE_APRS_TX)
         // Acknowledge a numbered message addressed to us (queued by the decoder).
         if (gAPRS_AckPending) {
             gAPRS_AckPending = false;
@@ -1573,7 +1605,7 @@ void APRS_Task(void)
             }
         }
 #endif
-#ifndef ENABLE_APRS_TX_TEST   // at normal power, beside a receiver on a table
+#if defined(ENABLE_APRS_TX) && !defined(ENABLE_APRS_TX_TEST)   // the test: a receiver on the same table
         // Automatic position beacon at the configured interval (keep-alive).
         if (gBeaconCountdown_500ms > 0 && --gBeaconCountdown_500ms == 0) {
             gBeaconCountdown_500ms = (uint16_t)gEeprom.APRS_INTERVAL * 120u;
@@ -1603,6 +1635,7 @@ void APRS_Task(void)
     APRS_TxCooldown();
 }
 
+#ifdef ENABLE_APRS_TX_PC
 // ---------------------------------------------------------------------------
 // Raw AX.25 transmission, for a host acting as a KISS TNC (UART 0x0708).
 //
@@ -1637,11 +1670,12 @@ static void APRS_PendingTx(void)
         return;
     const uint16_t n = gRawTxLen;
     gRawTxLen = 0;
-    gAPRSState = APRS_STATE_TRANSMITTING;
-    APRS_StopListening();
-    APRS_TxFrame(gRawTxFrame, n);
-    gAPRSState = APRS_STATE_WAITING;
+    if (APRS_TxBegin()) {
+        APRS_TxFrame(gRawTxFrame, n);
+        gAPRSState = APRS_STATE_WAITING;
+    }
 }
+#endif // ENABLE_APRS_TX_PC
 
 #ifdef ENABLE_APRS_ACOUSTIC
 // ---------------------------------------------------------------------------
@@ -1843,5 +1877,7 @@ void APRS_TxCooldown(void)
             last_tx = 0;
         }
     }
+#ifdef ENABLE_APRS_TX_PC
     APRS_PendingTx();
+#endif
 }

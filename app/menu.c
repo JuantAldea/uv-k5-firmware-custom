@@ -58,11 +58,13 @@ static int APRS_EditMaxLen(int id, int *dot_pos)
         case MENU_APRS_MSGTO:
 #endif
                                 len = 9;          break;
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_CMNT:
 #ifdef ENABLE_APRS_MSG
         case MENU_APRS_MSGTXT:
 #endif
                                 len = 31;          break;
+#endif
         case MENU_APRS_LOC:    len = 15; dot = 15; break;  // numeric, no dot
     }
     if (dot_pos)
@@ -412,7 +414,9 @@ int MENU_GetLimits(uint8_t menu_id, int32_t *pMin, int32_t *pMax)
 #ifdef ENABLE_APRS_DIGI
         case MENU_APRS_DIGI:
 #endif
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_TX:
+#endif
 #ifdef ENABLE_APRS_MSG
         case MENU_APRS_MSGSND:
 #endif
@@ -421,10 +425,12 @@ int MENU_GetLimits(uint8_t menu_id, int32_t *pMin, int32_t *pMax)
 #endif
             *pMax = 1;  // OFF/ON
             break;
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_INTV:
             *pMin = 0;
             *pMax = 60;  // 0 = beacon off, 1-60 minutes
             break;
+#endif
         case MENU_APRS_SSID:
             *pMax = 15;  // SSID 0-15
             break;
@@ -960,10 +966,12 @@ void MENU_AcceptSetting(void)
             gAPRS_DIGI = (gSubMenuSelection != 0);
             break;
 #endif
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_INTV:
             gEeprom.APRS_INTERVAL = gSubMenuSelection;
             APRS_ResetBeaconTimer();
             break;
+#endif
         case MENU_APRS_CALL:
             // Sanitize callsign: A-Z/0-9, stop at '_' padding or space.
             {
@@ -1008,6 +1016,7 @@ void MENU_AcceptSetting(void)
                 }
             }
             break;
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_CMNT:
             // Copy + trim, limit to 31 chars.
             {
@@ -1020,6 +1029,7 @@ void MENU_AcceptSetting(void)
                 gEeprom.APRS_COMMENT[len] = 0;
             }
             break;
+#endif
 #ifdef ENABLE_APRS_MSG
         case MENU_APRS_MSGTO:
             {
@@ -1053,6 +1063,7 @@ void MENU_AcceptSetting(void)
                 APRS_SendMessage();
             break;
 #endif
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_TX:
             // Trigger manual transmission (toggle behavior)
             if (gSubMenuSelection == 1) {
@@ -1061,6 +1072,7 @@ void MENU_AcceptSetting(void)
                 // Menu will exit after transmission
             }
             break;
+#endif
 #endif
         case MENU_F1SHRT:
         case MENU_F1LONG:
@@ -1148,8 +1160,11 @@ void MENU_AcceptSetting(void)
 #ifdef ENABLE_APRS_DIGI
         case MENU_APRS_DIGI:
 #endif
-        case MENU_APRS_ON:   case MENU_APRS_INTV: case MENU_APRS_CALL:
-        case MENU_APRS_SSID:  case MENU_APRS_LOC: case MENU_APRS_CMNT:
+#ifdef ENABLE_APRS_TX
+        case MENU_APRS_INTV:  case MENU_APRS_CMNT:
+#endif
+        case MENU_APRS_ON:    case MENU_APRS_CALL:
+        case MENU_APRS_SSID:  case MENU_APRS_LOC:
 #ifdef ENABLE_APRS_MSG
         case MENU_APRS_MSGTO: case MENU_APRS_MSGTXT:
 #endif
@@ -1471,9 +1486,11 @@ void MENU_ShowCurrentSetting(void)
             gSubMenuSelection = gAPRS_DIGI;
             break;
 #endif
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_INTV:
             gSubMenuSelection = gEeprom.APRS_INTERVAL;
             break;
+#endif
         case MENU_APRS_CALL:
             strcpy(edit, gEeprom.APRS_CALLSIGN);
             break;
@@ -1483,9 +1500,11 @@ void MENU_ShowCurrentSetting(void)
         case MENU_APRS_LOC:
             edit[0] = 0;
             break;
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_CMNT:
             strcpy(edit, gEeprom.APRS_COMMENT);
             break;
+#endif
 #ifdef ENABLE_APRS_MSG
         case MENU_APRS_MSGTO:
             strcpy(edit, gAPRS_MsgTo);
@@ -1494,15 +1513,19 @@ void MENU_ShowCurrentSetting(void)
             strcpy(edit, gAPRS_MsgText);
             break;
 #endif
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_TX:
+#endif
 #ifdef ENABLE_APRS_MSG
         case MENU_APRS_MSGSND:
 #endif
 #ifdef ENABLE_APRS_ACOUSTIC
         case MENU_APRS_ACIN:
 #endif
+#if defined(ENABLE_APRS_TX) || defined(ENABLE_APRS_ACOUSTIC)
             gSubMenuSelection = 0;  // Always start at OFF
             break;
+#endif
 #endif
         #ifdef ENABLE_NOAA
             case MENU_NOAA_S:
@@ -1975,10 +1998,12 @@ static void MENU_Key_MENU(const bool bKeyPressed, const bool bKeyHeld)
         // MENU press instead of opening a submenu and demanding an OFF->ON step
         // (the menu shows "SEND BEACON" / "SEND MESSAGE" as the value, so what
         // the key does is visible before it is pressed).
+#ifdef ENABLE_APRS_TX
         if (UI_MENU_GetCurrentMenuId() == MENU_APRS_TX) {
             APRS_TransmitNow();
             return;
         }
+#endif
 #ifdef ENABLE_APRS_MSG
         if (UI_MENU_GetCurrentMenuId() == MENU_APRS_MSGSND) {
             APRS_SendMessage();
@@ -2081,12 +2106,14 @@ static void MENU_Key_MENU(const bool bKeyPressed, const bool bKeyHeld)
                     for (edit_index = 0; edit_index < 15; edit_index++)
                         edit[edit_index] = '0';
                     break;
+#ifdef ENABLE_APRS_TX
                 case MENU_APRS_CMNT:
                     strcpy(edit, gEeprom.APRS_COMMENT);
                     edit_index = strlen(edit);
                     while (edit_index < 31)
                         edit[edit_index++] = ' ';
                     break;
+#endif
 #ifdef ENABLE_APRS_MSG
                 case MENU_APRS_MSGTO:
                     strcpy(edit, gAPRS_MsgTo);
@@ -2224,12 +2251,15 @@ static void MENU_Key_STAR(const bool bKeyPressed, const bool bKeyHeld)
 
 #ifdef ENABLE_APRS
     if (gIsInSubMenu && edit_index >= 0 &&
-        (UI_MENU_GetCurrentMenuId() == MENU_APRS_CALL ||
+        (
 #ifdef ENABLE_APRS_MSG
          UI_MENU_GetCurrentMenuId() == MENU_APRS_MSGTO ||
          UI_MENU_GetCurrentMenuId() == MENU_APRS_MSGTXT ||
 #endif
-         UI_MENU_GetCurrentMenuId() == MENU_APRS_CMNT))
+#ifdef ENABLE_APRS_TX
+         UI_MENU_GetCurrentMenuId() == MENU_APRS_CMNT ||
+#endif
+         UI_MENU_GetCurrentMenuId() == MENU_APRS_CALL))
     {
         const int menu_id = UI_MENU_GetCurrentMenuId();
         const int max_len = APRS_EditMaxLen(menu_id, NULL);
@@ -2484,6 +2514,8 @@ void MENU_ProcessKeys(KEY_Code_t Key, bool bKeyPressed, bool bKeyHeld)
             if ((UI_MENU_GetCurrentMenuId() == MENU_MEM_NAME
 #ifdef ENABLE_APRS
                  || UI_MENU_GetCurrentMenuId() == MENU_APRS_CALL
+#endif
+#ifdef ENABLE_APRS_TX
                  || UI_MENU_GetCurrentMenuId() == MENU_APRS_CMNT
 #endif
                 ) && edit_index >= 0)
@@ -2494,7 +2526,9 @@ void MENU_ProcessKeys(KEY_Code_t Key, bool bKeyPressed, bool bKeyHeld)
                     int max_len = 10;
 #ifdef ENABLE_APRS
                     if (UI_MENU_GetCurrentMenuId() == MENU_APRS_CALL) max_len = 9;
-                    else if (UI_MENU_GetCurrentMenuId() == MENU_APRS_CMNT) max_len = 31;
+#endif
+#ifdef ENABLE_APRS_TX
+                    if (UI_MENU_GetCurrentMenuId() == MENU_APRS_CMNT) max_len = 31;
 #endif
                     if (edit_index < max_len)
                     {

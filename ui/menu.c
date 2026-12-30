@@ -54,18 +54,24 @@ const t_menu_item MenuList[] =
 #ifdef ENABLE_APRS_DIGI
     {"Digi",    MENU_APRS_DIGI      },
 #endif
+#ifdef ENABLE_APRS_TX
     {"Intv",    MENU_APRS_INTV      },
+#endif
     {"Call",    MENU_APRS_CALL      },
     {"SSID",    MENU_APRS_SSID      },
     {"Loc",     MENU_APRS_LOC       },
+#ifdef ENABLE_APRS_TX
     {"Cmnt",    MENU_APRS_CMNT      },
+#endif
 #ifdef ENABLE_APRS_MSG
     {"MsgTo",   MENU_APRS_MSGTO     },
     {"Msg",     MENU_APRS_MSGTXT    },
     {"Send",    MENU_APRS_MSGSND    },
     {"RdMsg",   MENU_APRS_MSGRD     },
 #endif
+#ifdef ENABLE_APRS_TX
     {"BEACON",  MENU_APRS_TX        },
+#endif
 #endif
 //   text,          menu ID
     {"Step",        MENU_STEP          },
@@ -1204,9 +1210,25 @@ void UI_DisplayMenu(void)
 #endif
             strcpy(String, gSubMenu_OFF_ON[gSubMenuSelection]);
             break;
+#ifdef ENABLE_APRS_TX
         case MENU_APRS_TX:      // one-shot actions: MENU fires them, no OFF/ON
             strcpy(String, "SEND\nBEACON");
             break;
+        case MENU_APRS_INTV:
+            if (gSubMenuSelection == 0)
+                strcpy(String, "OFF");
+            else
+                sprintf(String, "%d min", gSubMenuSelection);
+            break;
+        case MENU_APRS_CMNT:
+            // Display comment from edit array
+            if (gIsInSubMenu && edit_index >= 0) {
+                sprintf(String, "%-10.10s", edit);
+            } else {
+                sprintf(String, "%-10.10s", gEeprom.APRS_COMMENT);
+            }
+            break;
+#endif
 #ifdef ENABLE_APRS_ACOUSTIC
         case MENU_APRS_ACIN:
             strcpy(String, "PHONE\nTO MIC");
@@ -1232,12 +1254,6 @@ void UI_DisplayMenu(void)
                 sprintf(String, "%-10.10s", gAPRS_MsgText);
             break;
 #endif
-        case MENU_APRS_INTV:
-            if (gSubMenuSelection == 0)
-                strcpy(String, "OFF");
-            else
-                sprintf(String, "%d min", gSubMenuSelection);
-            break;
         case MENU_APRS_CALL:
             // Display callsign from edit array
             if (gIsInSubMenu && edit_index >= 0) {
@@ -1254,14 +1270,6 @@ void UI_DisplayMenu(void)
                 sprintf(String, "%.5s-\n%.5s-\n%.5s", edit, edit + 5, edit + 10);
             else
                 APRS_FormatLatLon(String);
-            break;
-        case MENU_APRS_CMNT:
-            // Display comment from edit array
-            if (gIsInSubMenu && edit_index >= 0) {
-                sprintf(String, "%-10.10s", edit);
-            } else {
-                sprintf(String, "%-10.10s", gEeprom.APRS_COMMENT);
-            }
             break;
 #endif
 

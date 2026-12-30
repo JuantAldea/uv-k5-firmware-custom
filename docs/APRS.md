@@ -114,7 +114,10 @@ Build a plain radio without APRS with `make ENABLE_APRS=0` (re-enable those
 features as desired).
 
 Flags:
-- `ENABLE_APRS` (default 1) — the whole APRS suite.
+- `ENABLE_APRS_TX`, `ENABLE_APRS_RX`, `ENABLE_APRS_TX_PC`, `ENABLE_APRS_RX_PC` (default
+  1) — sending, receiving, and a PC doing either: see the README.
+- `ENABLE_APRS` (default 1) — `0` leaves out all of it.
+- `ENABLE_APRS_MSG` (default 1) — composing messages, and RdMsg.
 - `ENABLE_AMATEUR_BAND_ONLY` (default 1) — restrict the VFO/TX to the Turkish
   amateur allocations reachable by the radio (17 m, 15 m, 12 m, 10 m, 6 m, 2 m,
   430–440 MHz, 23 cm). Set `=0` to remove the restriction. **It also turns
@@ -202,8 +205,13 @@ Hosted (Chrome; iOS unsupported — its browsers lack Web Serial/WebUSB):
 
 Local scripts (Python + pyserial):
 
-- `utils/aprs_pc.py <port> msg|beacon|monitor` — send a message/beacon or watch
-  decoded packets from a PC.
+- `utils/aprs_pc.py <port> beacon|position|msg|raw` — send from a PC. It says so if the
+  radio refused.
+- `utils/aprs_pc.py <port> monitor [--json]|status|listen` — the received packets,
+  parsed: addresses, path, type, position (uncompressed, compressed or Mic-E), altitude,
+  comment and the raw bytes. The radio decodes packets of up to 78 bytes, addresses
+  included, and leaves longer ones out. `listen on` also starts the automatic beacon if
+  Intv has one.
 - `utils/aprs_test.py <port>` — make a test build send (see above).
 - `utils/k5flash.py <port> f4hwn.bin '*F4HWN <ver>'` — flash over USB.
 - `utils/aprs_hdlc_test.c` — host-side self-test of the encoder, RX decoder and

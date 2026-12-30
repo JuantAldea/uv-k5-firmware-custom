@@ -590,8 +590,55 @@ bool UART_IsCommandAvailable(void)
     return (CRC_Calculate(UART_Command.Buffer, Size) != CRC) ? false : true;
 }
 
-// These transmit at the normal power, so not from beside a receiver on a table
-#if defined(ENABLE_APRS) && !defined(ENABLE_APRS_TX_TEST)
+#if defined(ENABLE_APRS_TX_PC) || defined(ENABLE_APRS_RX_PC)
+typedef struct {
+    Header_t Header;
+    uint8_t  Ok;
+    uint8_t  Padding[3];
+} REPLY_ack_t;
+
+static void APRS_Reply(uint16_t ID, bool ok)
+{
+    REPLY_ack_t Reply = {.Header = {.ID = ID, .Size = sizeof(Reply) - sizeof(Header_t)}, .Ok = ok};
+    SendReply(&Reply, sizeof(Reply));
+}
+
+// 0x0706: switch APRS listening on/off.  Data = { uint8_t On }.  acks 0x0707.
+// Only the flag is touched: the main loop calls APRS_Task()/APRS_StopListening()
+// from it every pass, so arming, disarming and the power-save guard follow.
+static void CMD_APRS_SetOn(const uint8_t *pBuffer)
+{
+    gEeprom.APRS_ON = pBuffer[sizeof(Header_t)] ? true : false;
+    APRS_ResetBeaconTimer();
+    SETTINGS_SaveAPRS();
+    APRS_Reply(0x0707, true);
+}
+#endif
+
+#ifdef ENABLE_APRS_RX_PC
+// 0x070A: how the receiver is doing, no payload. The packets themselves come by
+// themselves as text, "APRSRAW:" and "APRS:": see APRS_EmitRaw(). Answered with
+// 0x070B. The frequency is the main screen's, in 10 Hz.
+static void CMD_APRS_RxStatus(void)
+{
+    struct {
+        Header_t Header;
+        uint32_t Frequency;
+        uint16_t Captures, Decoded;
+        uint8_t  On, Mode;
+        int16_t  Rssi_dBm;
+    } Reply = {.Header = {.ID = 0x070B, .Size = sizeof(Reply) - sizeof(Header_t)}};
+
+    Reply.Frequency = gRxVfo->pRX->Frequency;
+    Reply.Mode      = gRxVfo->Modulation;
+    Reply.On        = gEeprom.APRS_ON;
+    Reply.Rssi_dBm  = BK4819_GetRSSI_dBm();
+    APRS_RxCounts(&Reply.Captures, &Reply.Decoded);
+    SendReply(&Reply, sizeof(Reply));
+}
+#endif
+
+#ifdef ENABLE_APRS_TX_PC
 // 0x0700: send an APRS message.  Data = dest[10] + text[30] (both NUL-padded).
 typedef struct {
     Header_t Header;
@@ -600,11 +647,7 @@ typedef struct {
 } CMD_0700_t;
 
 // 0x0702: transmit a position beacon from the stored location (no payload).
-typedef struct {
-    Header_t Header;
-    uint8_t  Ok;
-    uint8_t  Padding[3];
-} REPLY_ack_t;
+// All of these say whether the packet went out.
 
 // 0x0704: beacon a supplied position (micro-degrees, e.g. live GPS from a
 // Web Serial / WebUSB page).  acks 0x0705.
@@ -617,31 +660,8 @@ typedef struct {
 static void CMD_APRS_BeaconAt(const uint8_t *pBuffer)
 {
     const CMD_0704_t *pCmd = (const CMD_0704_t *)pBuffer;
-    REPLY_ack_t Reply;
 
-    APRS_BeaconAt(pCmd->Lat, pCmd->Lon);
-
-    Reply.Header.ID   = 0x0705;
-    Reply.Header.Size = sizeof(Reply) - sizeof(Header_t);
-    Reply.Ok          = 1;
-    SendReply(&Reply, sizeof(Reply));
-}
-
-// 0x0706: switch APRS listening on/off.  Data = { uint8_t On }.  acks 0x0707.
-// Only the flag is touched: the main loop calls APRS_Task()/APRS_StopListening()
-// from it every pass, so arming, disarming and the power-save guard follow.
-static void CMD_APRS_SetOn(const uint8_t *pBuffer)
-{
-    REPLY_ack_t Reply;
-
-    gEeprom.APRS_ON = pBuffer[sizeof(Header_t)] ? true : false;
-    APRS_ResetBeaconTimer();
-    SETTINGS_SaveAPRS();
-
-    Reply.Header.ID   = 0x0707;
-    Reply.Header.Size = sizeof(Reply) - sizeof(Header_t);
-    Reply.Ok          = 1;
-    SendReply(&Reply, sizeof(Reply));
+    APRS_Reply(0x0705, APRS_BeaconAt(pCmd->Lat, pCmd->Lon));
 }
 
 // 0x0708: transmit a raw AX.25 frame supplied by the host (KISS TNC mode).
@@ -650,18 +670,12 @@ static void CMD_APRS_SetOn(const uint8_t *pBuffer)
 // radio is busy — the host must be told, not left to assume it went out.
 static void CMD_APRS_TxRaw(const uint8_t *pBuffer, uint16_t size)
 {
-    REPLY_ack_t Reply;
-
-    Reply.Header.ID   = 0x0709;
-    Reply.Header.Size = sizeof(Reply) - sizeof(Header_t);
-    Reply.Ok          = APRS_QueueRawFrame(&pBuffer[sizeof(Header_t)], size) ? 1 : 0;
-    SendReply(&Reply, sizeof(Reply));
+    APRS_Reply(0x0709, APRS_QueueRawFrame(&pBuffer[sizeof(Header_t)], size));
 }
 
 static void CMD_APRS_Send(const uint8_t *pBuffer, bool beacon)
 {
-    REPLY_ack_t Reply;
-    uint8_t ok = 1;
+    bool ok;
 
     if (!beacon) {
 #ifdef ENABLE_APRS_MSG
@@ -669,19 +683,16 @@ static void CMD_APRS_Send(const uint8_t *pBuffer, bool beacon)
         memcpy(gAPRS_MsgTo,   pCmd->Dest, 9);  gAPRS_MsgTo[9]   = 0;
         memcpy(gAPRS_MsgText, pCmd->Text, 30); gAPRS_MsgText[30] = 0;
         gAPRS_MsgDirty = true;   // a PC-sent message is always a new one
-        APRS_SendMessage();
+        ok = APRS_SendMessage();
 #else
         (void)pBuffer;
-        ok = 0;   // ENABLE_APRS_MSG=0: message send isn't built in
+        ok = false;   // ENABLE_APRS_MSG=0: message send isn't built in
 #endif
     } else {
-        APRS_TransmitNow();
+        ok = APRS_TransmitNow();
     }
 
-    Reply.Header.ID   = beacon ? 0x0703 : 0x0701;
-    Reply.Header.Size = sizeof(Reply) - sizeof(Header_t);
-    Reply.Ok          = ok;
-    SendReply(&Reply, sizeof(Reply));
+    APRS_Reply(beacon ? 0x0703 : 0x0701, ok);
 }
 #endif
 
@@ -892,7 +903,7 @@ void UART_HandleCommand(void)
             break;
 #endif
     
-#if defined(ENABLE_APRS) && !defined(ENABLE_APRS_TX_TEST)
+#ifdef ENABLE_APRS_TX_PC
         case 0x0700:
             CMD_APRS_Send(UART_Command.Buffer, false);
             break;
@@ -905,12 +916,20 @@ void UART_HandleCommand(void)
             CMD_APRS_BeaconAt(UART_Command.Buffer);
             break;
 
+        case 0x0708:
+            CMD_APRS_TxRaw(UART_Command.Buffer, UART_Command.Header.Size);
+            break;
+#endif
+
+#if defined(ENABLE_APRS_TX_PC) || defined(ENABLE_APRS_RX_PC)
         case 0x0706:
             CMD_APRS_SetOn(UART_Command.Buffer);
             break;
+#endif
 
-        case 0x0708:
-            CMD_APRS_TxRaw(UART_Command.Buffer, UART_Command.Header.Size);
+#ifdef ENABLE_APRS_RX_PC
+        case 0x070A:
+            CMD_APRS_RxStatus();
             break;
 #endif
 

@@ -29,14 +29,27 @@
 // Initialize APRS system
 void APRS_Init(void);
 
-// Manual transmission trigger
-void APRS_TransmitNow(void);
+#ifdef ENABLE_APRS_TX
+// Manual transmission trigger. This and the other two: true if it went out.
+bool APRS_TransmitNow(void);
+#endif
 
 // (Re)start the automatic beacon interval timer (call when APRS/Intv changes)
 void APRS_ResetBeaconTimer(void);
 
+#ifdef ENABLE_APRS_TX
 // Beacon a specific position in micro-degrees (UART 0x0704 / live GPS)
-void APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg);
+bool APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg);
+
+// True once after a packet went out, or was refused: the chip and the frequency
+// are the main screen's again. For a screen that sets them otherwise.
+bool APRS_TookRadio(void);
+#endif
+
+#ifdef ENABLE_APRS_RX_PC
+// Since power-on: times the modem started, on noise too, and packets decoded.
+void APRS_RxCounts(uint16_t *captures, uint16_t *decoded);
+#endif
 
 #ifdef ENABLE_APRS_TX_TEST
 #define APRS_TEST_COMMENT_MAX 23u   // " #999 TONES 99 P7 +0.5%"
@@ -47,9 +60,11 @@ uint16_t APRS_SendTestPacket(const char *comment, uint8_t level, uint32_t clock_
 void APRS_Task(void);
 void APRS_TxCooldown(void);   // runs even while listening is OFF (TX needs no RX)
 
+#ifdef ENABLE_APRS_TX_PC
 // Raw AX.25 TX for a host acting as a KISS TNC. Frame excludes the FCS.
 #define APRS_RAWTX_MAX 150u   // see the bitstream-budget note in aprs_minimal.c
 bool APRS_QueueRawFrame(const uint8_t *frame, uint16_t len);
+#endif
 
 #ifdef ENABLE_APRS_ACOUSTIC
 // Blocking: listens on the microphone for a Manchester/OOK position frame.
@@ -72,7 +87,7 @@ void APRS_StopListening(void);
 
 // Messaging
 #ifdef ENABLE_APRS_MSG
-void APRS_SendMessage(void);
+bool APRS_SendMessage(void);
 // Re-show the last message addressed to us (menu "RdMsg"). RAM only, so it is
 // lost on a power cycle; "NO MESSAGE" if nothing has arrived this session.
 void APRS_RecallMessage(void);

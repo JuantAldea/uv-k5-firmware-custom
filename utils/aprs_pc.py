@@ -1,112 +1,150 @@
 #!/usr/bin/env python3
-"""PC control for UV-K5 APRS firmware (normal mode, radio powered on).
+"""APRS from a PC, with a UV-K5 on the programming cable.
 
-  aprs_pc.py <port> msg <DEST> <text...>   send an APRS message
-  aprs_pc.py <port> beacon                  transmit a position beacon
-  aprs_pc.py <port> monitor                 print decoded packets as they arrive
+Receiving, with ENABLE_APRS_RX_PC (doesn't transmit):
+    aprs_pc.py /dev/ttyUSB0 status                  is it listening, where, and what has it decoded
+    aprs_pc.py /dev/ttyUSB0 monitor                 the packets as they arrive
+    aprs_pc.py /dev/ttyUSB0 monitor --json          a JSON object a line, for another program
+    aprs_pc.py /dev/ttyUSB0 listen on               switch listening on or off
 
-The obfuscated command protocol matches egzumer/K5TOOL; the monitor simply
-watches for the plain "APRS:" lines the firmware emits on every decode.
+Sending, with ENABLE_APRS_TX_PC (transmits at once, on the main screen's frequency and power):
+    aprs_pc.py /dev/ttyUSB0 beacon                  the position saved in the radio
+    aprs_pc.py /dev/ttyUSB0 position 45.0 -93.0     another position
+    aprs_pc.py /dev/ttyUSB0 msg N0CALL-7 hello      a message
+    aprs_pc.py /dev/ttyUSB0 raw "N0CALL-7>APRS,WIDE1-1:>testing"
+
+"listen on" also starts the automatic beacon, if the radio's Intv menu has one: it
+transmits some 15 s later, and then every time that is set.
+
+The radio decodes packets of up to 78 bytes, addresses included, and leaves longer
+ones out. Needs pyserial.
 """
-import sys
+import argparse
+import json
 import struct
-import serial
+import sys
+import time
 
-XOR = bytes([0x16, 0x6C, 0x14, 0xE6, 0x2E, 0x91, 0x0D, 0x40,
-             0x21, 0x35, 0xD5, 0x40, 0x13, 0x03, 0xE9, 0x80])
+from k5link import Link, build_frame, pack_position, parse_frame
 
-
-def crc16(data):
-    crc = 0
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return crc
+RAW_MAX = 150                                           # APRS_RAWTX_MAX
+MODES = ("FM", "AM", "USB", "BYP", "RAW")
 
 
-def obf(data):
-    return bytes(c ^ XOR[i % 16] for i, c in enumerate(data))
+def reply(answer, needs):
+    if answer is None:
+        sys.exit(f"The radio doesn't answer. Is it on, on its main screen, and is its image built with {needs}=1?")
+    return answer
 
 
-def frame(payload):
-    body = obf(payload + struct.pack("<H", crc16(payload)))
-    return b"\xAB\xCD" + struct.pack("<H", len(payload)) + body + b"\xDC\xBA"
+def sent(answer, what):
+    if not reply(answer, "ENABLE_APRS_TX_PC")[0]:
+        sys.exit("The radio didn't send it. It refuses without a callsign, while it is transmitting or has "
+                 "just sent, and on a frequency where F Lock doesn't let it transmit")
+    print(what)
 
 
-def send_cmd(ser, cmd_id, data=b""):
-    payload = struct.pack("<HH", cmd_id, len(data)) + data
-    ser.write(frame(payload))
-    ser.flush()
+def status(link):
+    freq, captures, decoded, on, mode, rssi = struct.unpack_from("<IHHBBh", reply(
+        link.request(0x070A), "ENABLE_APRS_RX_PC"))
+    return {"listening": bool(on), "freq_mhz": freq / 100000, "mode": MODES[mode] if mode < len(MODES) else str(mode),
+            "rssi_dbm": rssi, "captures": captures, "decoded": decoded}
 
 
-def read_reply(ser, timeout=3.0):
-    ser.timeout = timeout
-    if ser.read(2) != b"\xAB\xCD":
-        return None
-    hdr = ser.read(2)
-    if len(hdr) != 2:
-        return None
-    size = struct.unpack("<H", hdr)[0]
-    rest = ser.read(size + 4)
-    if len(rest) < size + 4:
-        return None
-    return obf(rest[: size + 2])[:size]
+def packets(link, seconds=None):
+    for line in link.listen(seconds):
+        if line.startswith("APRSRAW:"):
+            try:
+                p = parse_frame(bytes.fromhex(line[8:]))
+            except ValueError:                          # a letter lost on the cable
+                p = None
+            if p:
+                yield {"received": time.strftime("%Y-%m-%dT%H:%M:%S"), **p}
 
 
-def cmd_msg(ser, dest, text):
-    dest = dest.upper().encode()[:9].ljust(10, b"\x00")
-    text = text.encode()[:30].ljust(30, b"\x00")
-    send_cmd(ser, 0x0700, dest + text)
-    r = read_reply(ser)
-    if r and len(r) >= 5 and r[0] | (r[1] << 8) == 0x0701 and r[4] == 1:
-        print(f"sent: {dest.rstrip(chr(0).encode()).decode()} <- {text.rstrip(chr(0).encode()).decode()}")
-    else:
-        print("no/!ack from radio (is APRS enabled and callsign set?)")
-
-
-def cmd_beacon(ser):
-    send_cmd(ser, 0x0702)
-    r = read_reply(ser)
-    print("beacon sent" if (r and (r[0] | (r[1] << 8)) == 0x0703) else "no ack from radio")
-
-
-def cmd_monitor(ser):
-    print("monitoring 144.800 decodes (Ctrl-C to stop)...")
-    ser.timeout = 1.0
-    buf = b""
-    while True:
-        chunk = ser.read(256)
-        if not chunk:
+def monitor(link, args):
+    if not args.json:
+        s = status(link)
+        print(f"{s['freq_mhz']:.4f} MHz, {'listening' if s['listening'] else 'NOT listening: use listen on'}. Ctrl-C to stop",
+              flush=True)
+    for p in packets(link, args.seconds):
+        if args.json:
+            print(json.dumps(p), flush=True)
             continue
-        buf += chunk
-        while b"\n" in buf:
-            line, buf = buf.split(b"\n", 1)
-            line = line.strip()
-            if line.startswith(b"APRS:"):
-                print(line[5:].decode(errors="replace"))
+        print(f"{p['received'][11:]}  {p['tnc2']}")
+        details = [p["type"]]
+        details += [f"{k} {p[k]}" for k in ("name", "addressee", "number") if k in p]
+        if "lat" in p:
+            details.append(f"{p['lat']:.5f}, {p['lon']:.5f}")
+        details += [f"{p[k]:g} {unit}" for k, unit in (("alt_m", "m"), ("speed_ms", "m/s"), ("course_deg", "degrees")) if k in p]
+        print("          " + ", ".join(details), flush=True)
 
 
 def main():
-    if len(sys.argv) < 3:
-        print(__doc__)
-        return 1
-    port, cmd = sys.argv[1], sys.argv[2]
-    ser = serial.Serial(port, 38400, timeout=1.0)
-    if cmd == "msg" and len(sys.argv) >= 5:
-        cmd_msg(ser, sys.argv[3], " ".join(sys.argv[4:]))
-    elif cmd == "beacon":
-        cmd_beacon(ser)
-    elif cmd == "monitor":
-        try:
-            cmd_monitor(ser)
-        except KeyboardInterrupt:
-            print()
-    else:
-        print(__doc__)
-        return 1
-    return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("port")
+    does = parser.add_subparsers(dest="does", required=True, metavar="command")
+    p = does.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = does.add_parser("monitor")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--seconds", type=float, help="stop after so long")
+    does.add_parser("listen").add_argument("on", choices=("on", "off"))
+    does.add_parser("beacon")
+    p = does.add_parser("position")
+    p.add_argument("lat", type=float)
+    p.add_argument("lon", type=float)
+    p = does.add_parser("msg")
+    p.add_argument("to")
+    p.add_argument("text", nargs="+")
+    does.add_parser("raw").add_argument("packet", help='"FROM>TO,PATH:text"')
+    args = parser.parse_args()
+
+    # Whatever can be wrong is found before the port is opened
+    data = b""
+    try:
+        if args.does == "position":
+            data = pack_position(args.lat, args.lon)
+        elif args.does == "msg":
+            to, text = args.to.upper().encode("ascii"), " ".join(args.text).encode("ascii")
+            if len(to) > 9 or len(text) > 30:
+                raise ValueError("up to 9 characters for the callsign and 30 for the text")
+            data = to.ljust(10, b"\0") + text.ljust(30, b"\0")
+        elif args.does == "raw":
+            data = build_frame(args.packet)
+            if len(data) > RAW_MAX:
+                raise ValueError(f"the packet has {len(data)} bytes, and {RAW_MAX} is the most the radio takes")
+    except UnicodeEncodeError:
+        sys.exit("Only plain ASCII letters")
+    except ValueError as e:
+        sys.exit(str(e))
+
+    link = Link(args.port)
+    try:
+        if args.does == "status":
+            s = status(link)
+            print(json.dumps(s) if args.json else
+                  f"{'Listening' if s['listening'] else 'Not listening'}, {s['freq_mhz']:.4f} MHz {s['mode']}, "
+                  f"{s['rssi_dbm']} dBm, {s['captures']} captures, {s['decoded']} packets decoded since power-on")
+        elif args.does == "monitor":
+            monitor(link, args)
+        elif args.does == "listen":
+            reply(link.request(0x0706, bytes([args.on == "on", 0, 0, 0])), "ENABLE_APRS_RX_PC")
+            print(f"Listening is {args.on}")
+        # These transmit, so they are asked for once only
+        elif args.does == "beacon":
+            sent(link.request(0x0702, tries=1, wait=4), "Beacon sent")
+        elif args.does == "position":
+            sent(link.request(0x0704, data, tries=1, wait=4), f"Position {args.lat:.5f}, {args.lon:.5f} sent")
+        elif args.does == "msg":
+            sent(link.request(0x0700, data, tries=1, wait=4), f"Message to {args.to.upper()} sent")
+        elif args.does == "raw":
+            sent(link.request(0x0708, data, tries=1, wait=4), "Packet handed to the radio, which sends it now")
+    except KeyboardInterrupt:
+        print()
+    finally:
+        link.close()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
