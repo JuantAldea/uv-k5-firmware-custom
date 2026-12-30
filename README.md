@@ -251,11 +251,20 @@ Under `utils/`:
   ```bash
   cc -Wall -o /tmp/rs41_test utils/rs41_test.c app/rs41.c -lm && /tmp/rs41_test
   ```
+- **`bench/`** — for developers ([docs/RS41.md](docs/RS41.md#trying-things-without-a-radio)).
+  `test_radio.py` tries APRS, RS41, the relay and the PC tools against a radio that is
+  pretended on the PC, and `compare.py` runs recorded RS41 captures through the decoder:
+  ```bash
+  python3 utils/bench/test_radio.py && python3 utils/bench/compare.py
+  ```
+  `record.py` makes such recordings, and `rt950.py` shows what an RT-950 PRO received.
 
 ## Documentation
 
 - **[`docs/APRS.md`](docs/APRS.md)** — user guide plus the full technical
   writeup (frame format, BK4819 register recipe, RX decoder, EEPROM layout).
+- **[`docs/RS41.md`](docs/RS41.md)** — what was measured receiving and sending RS41, the
+  tools to try it with, and what isn't done.
 - **`docs/bk4819/`** — the official Beken datasheet, technical reference manual,
   register list and application note.
 

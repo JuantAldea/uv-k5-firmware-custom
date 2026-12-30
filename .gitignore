@@ -10,6 +10,7 @@ compile_commands.json
 /docs/*
 !/docs/bk4819/
 !/docs/APRS.md
+!/docs/RS41.md
 !/docs/flash-budget.md
 # docs/flagcost.tsv stays ignored on purpose: it is regenerable build output
 # (sh utils/flag_cost_sweep.sh), and flash-budget.md carries the conclusions
@@ -27,4 +28,10 @@ f4hwn.*
 /CLAUDE.md
 /dist/
 /f4hwn_verified.bin
+
+# scratch work: one-off scripts and results, some with the operator's callsign and
+# network names. Here rather than in /tmp, which a reboot empties. utils/bench has the
+# tools worth keeping
+/work/
+/utils/bench/build/
 __pycache__/
