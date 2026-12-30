@@ -264,6 +264,9 @@ static void APRS_KeyUp(void)
         gEeprom.VfoInfo[i].TXP_CalculatedSetting = (uint8_t)(low.TXP_CalculatedSetting * (APRS_BENCH_POWER - 3u) / 4u);
     }
 #endif
+#ifdef ENABLE_RS41
+    BATTERY_Measure();        // the RS41 screen may be open: see there
+#endif
     RADIO_PrepareTX();
 #ifdef APRS_BENCH_POWER
     for (uint8_t i = 0; i < 2; i++)
@@ -1421,11 +1424,14 @@ bool APRS_TransmitNow(void)
 }
 #endif // ENABLE_APRS_TX
 
-#ifdef ENABLE_APRS_TX_TEST
-// A third party's position as an APRS Item, not a plain position beacon: this
-// station isn't at (lat,lon), so claiming "!" (my position) would be wrong.
-// Symbol is the primary-table balloon ('O'); altitude rides in the standard
-// "/A=NNNNNN" (feet) comment extension.
+#if defined(ENABLE_RS41_RELAY) || defined(ENABLE_APRS_TX_TEST)
+// Report a third party's position (e.g. a tracked radiosonde) as an APRS
+// Item, not a plain position beacon: this station isn't physically at
+// (lat,lon), so claiming "!" (my position) would be wrong. An Item needs no
+// timestamp (unlike the similar Object Report), which matters here because
+// RS41's GPS_TIME block gives hour/min/sec but no day-of-month to build one
+// from. Symbol is the primary-table balloon ('O'); altitude rides in the
+// standard "/A=NNNNNN" (feet) comment extension.
 #define APRS_ITEM_MAX (1u + 9u + 1u + 21u + 9u)
 
 static uint16_t APRS_BuildItem(uint8_t *out, const char *name, int32_t lat_udeg, int32_t lon_udeg, int32_t alt_cm)
@@ -1463,9 +1469,24 @@ static uint16_t APRS_BuildItem(uint8_t *out, const char *name, int32_t lat_udeg,
 }
 #endif
 
+#ifdef ENABLE_RS41_RELAY
+void APRS_BeaconItem(const char *name, int32_t lat_udeg, int32_t lon_udeg, int32_t alt_cm)
+{
+    if (!APRS_TxBegin())
+        return;
+
+    uint8_t frame[7*4 + 2 + APRS_ITEM_MAX + 2];
+    uint16_t idx = APRS_BuildHeader(frame);
+    idx += APRS_BuildItem(&frame[idx], name, lat_udeg, lon_udeg, alt_cm);
+
+    APRS_TxFrame(frame, idx);
+    gAPRSState = APRS_STATE_WAITING;
+}
+#endif // ENABLE_RS41_RELAY
+
 #ifdef ENABLE_APRS_TX_TEST
-// One packet of app/aprs_tx_test.c, on a transmitter it has keyed. An
-// item from a made-up place, without a digipeater path: nothing should
+// One packet of app/aprs_tx_test.c, on a transmitter it has keyed. The same
+// item the RS41 relay sends, but without a digipeater path: nothing should
 // repeat a test. `level` 0 is the chip's modem, otherwise see APRS_SendTones(),
 // whose result this returns.
 uint16_t APRS_SendTestPacket(const char *comment, uint8_t level, uint32_t clock_hz)

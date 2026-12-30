@@ -30,6 +30,9 @@
 #ifdef ENABLE_APRS_TX_TEST
     #include "app/aprs_tx_test.h"
 #endif
+#ifdef ENABLE_RS41
+    #include "app/radiosonde.h"
+#endif
 #include "app/main.h"
 #include "app/scanner.h"
 
@@ -271,6 +274,9 @@ static void processFKeyFunction(const KEY_Code_t Key, const bool beep)
         case KEY_9:
 #if defined(ENABLE_APRS_TX_TEST)
             APP_RunAprsTxTest();
+            gRequestDisplayScreen = DISPLAY_MAIN;
+#elif defined(ENABLE_RS41)
+            APP_RunRadiosonde();
             gRequestDisplayScreen = DISPLAY_MAIN;
 #else
             if (RADIO_CheckValidChannel(gEeprom.CHAN_1_CALL, false, 0)) {

@@ -95,10 +95,25 @@ On the air so far, on 144.900 MHz to an RT-950 PRO running ferrite 0.9.18 (2026-
 | 5 | -42 to -49 dBm | 10 of 10 decoded | 0 of 5 |
 | 4 | about -55 dBm, squelch mostly closed | 0 of 5 | 0 of 5 |
 
-`APRS_BENCH_POWER=3` to `7` makes any other image send every APRS packet, the automatic
-beacon too, at that power of the table above, whatever the VFO is set to, and without a
-digipeater path, so that nothing repeats it. Talking (PTT on the main screen) still uses
-the VFO's own power. For the bench only.
+### Testing the relay on a table
+
+`make ENABLE_RS41=1 ENABLE_RS41_RELAY_TEST=1` gives the RS41 image with 9 on the Sonde
+screen (F + 9) relaying a made-up fix, `TEST0001`, on the main screen's frequency. In
+this image `APRS_BENCH_POWER` is 5: every APRS packet, the automatic beacon too, goes
+out at power 5 of the table above whatever the VFO is set to, and without a digipeater
+path, so that nothing repeats it. Talking (PTT on the main screen) still uses the VFO's
+own power. `APRS_BENCH_POWER=3` to `7` does the same for any other image. For the
+bench only.
+
+A decoded sonde is relayed in it too, with the relay switched on (PTT), but
+`RS41_RELAY_TEST_WAIT` (8) seconds after its frame, so that one RT-950 PRO can send the
+RS41 frame and then go back to its APRS screen for the relay. The title counts them
+down, `SONDE8` to `SONDE1`; PTT meanwhile calls it off. The normal image relays at once.
+
+An RT-950 PRO decoded a relayed made-up fix at -48 dBm, and then its own RS41 frame's
+position relayed back to it (2026-12-30). ferrite lists it under
+the relaying station's callsign, and goes on showing that station's last comment,
+because a relayed fix has none.
 
 ## Building
 
@@ -117,7 +132,7 @@ Flags:
 - `ENABLE_APRS_TX`, `ENABLE_APRS_RX`, `ENABLE_APRS_TX_PC`, `ENABLE_APRS_RX_PC` (default
   1) — sending, receiving, and a PC doing either: see the README.
 - `ENABLE_APRS` (default 1) — `0` leaves out all of it.
-- `ENABLE_APRS_MSG` (default 1) — composing messages, and RdMsg.
+- `ENABLE_APRS_MSG` (default 1, 0 with RS41) — composing messages, and RdMsg.
 - `ENABLE_AMATEUR_BAND_ONLY` (default 1) — restrict the VFO/TX to the Turkish
   amateur allocations reachable by the radio (17 m, 15 m, 12 m, 10 m, 6 m, 2 m,
   430–440 MHz, 23 cm). Set `=0` to remove the restriction. **It also turns

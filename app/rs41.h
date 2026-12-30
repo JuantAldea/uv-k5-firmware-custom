@@ -1,0 +1,96 @@
+/* RS41 Radiosonde Decoder for Quansheng UV-K5
+ * Ported from rs1729/RS (rs41mod.c) - GPL License
+ * Adapted for ARM Cortex-M0 (DP32G030) with limited RAM/Flash
+ *
+ * RS41 Protocol:
+ *   - 4800 baud GFSK on 400-406 MHz
+ *   - 320 byte frames, XOR scrambled
+ *   - CRC-16 per block, Reed-Solomon ECC (48 bytes)
+ *   - Blocks: STATUS(0x79), GPS_TIME(0x7C), GPS_POS(0x7B), PTU(0x7A)
+ */
+
+#ifndef APP_RS41_H
+#define APP_RS41_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+// RS41 frame constants
+#define RS41_FRAME_LEN       320   // standard frame length
+#define RS41_HEADER_LEN      8     // sync header bytes (after XOR descramble)
+#define RS41_ECC_LEN         48    // Reed-Solomon ECC bytes (skipped)
+#define RS41_XOR_MASK_LEN    64    // LFSR XOR mask length
+#define RS41_PREAMBLE_BITS   320   // preamble 0101... bits
+#define RS41_SYNC_BITS       64    // header sync = 8 bytes
+
+// Block IDs
+#define RS41_BLK_STATUS      0x79
+#define RS41_BLK_MEAS        0x7A  // PTU measurements
+#define RS41_BLK_GPS_INFO    0x7C  // GPS week + TOW
+#define RS41_BLK_GPS_POS     0x7B  // ECEF position + velocity
+
+// CRC bitmask for validation
+#define RS41_CRC_STATUS      (1 << 0)
+#define RS41_CRC_PTU         (1 << 1)
+#define RS41_CRC_GPS1        (1 << 2)
+#define RS41_CRC_GPS3        (1 << 3)
+
+// Decoded telemetry data — minimal struct (~60 bytes without frame buffer)
+typedef struct {
+    // STATUS block
+    uint16_t frame_nr;
+    char     sonde_id[10];    // 8 chars + NUL + pad
+    uint16_t batt_mv;         // battery millivolts
+
+    // GPS TIME block (GPS1 / 0x7C)
+    uint16_t gps_week;
+    uint32_t gps_tow_ms;      // GPS time of week in ms
+    uint8_t  gps_hour;
+    uint8_t  gps_min;
+    uint8_t  gps_sec;
+
+    // GPS POSITION block (GPS3 / 0x7B)
+    // Stored as fixed-point to avoid float: value * 1e6
+    int32_t  lat_1e6;         // latitude  * 1e6 (degrees)
+    int32_t  lon_1e6;         // longitude * 1e6 (degrees)
+    int32_t  alt_cm;          // altitude in centimeters
+    int16_t  vH_cm;           // horizontal speed cm/s
+    int16_t  vV_cm;           // vertical speed cm/s
+    uint16_t heading;         // degrees * 10
+    uint8_t  numSV;           // number of satellites
+
+    // CRC validation
+    uint8_t  crc_ok;          // the blocks the last frame had: RS41_CRC_...
+
+    // Decode status
+    bool     valid;           // the ID is known
+    bool     has_pos;         // and the position is that sonde's
+} RS41_Data_t;
+
+typedef struct {
+    uint8_t     frame[RS41_FRAME_LEN];   // descrambled; only the blocks just read
+    RS41_Data_t data;
+    uint32_t    frames_received;         // with any good block
+    uint32_t    frames_crc_ok;           // with a good STATUS block: the ID
+} RS41_Decoder_t;
+
+void RS41_Init(RS41_Decoder_t *dec);
+
+// Decodes what there is in `count` received bits (first one highest in its
+// byte), in either polarity: a frame, whole or not. True if dec->data has
+// something new; its crc_ok says what. A position whose ID was lost is only
+// taken when it is close to the last one of the sonde already known.
+bool RS41_Decode(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count);
+
+#ifdef ENABLE_RS41_MODEM_TEST
+typedef struct {
+    uint8_t header_errors;       // in the first 32 bits
+    uint16_t start;              // where the header begins, in bits
+    int16_t status, position;    // where these blocks were found: bits lost before them, negative
+} RS41_Slip_t;
+
+// Decodes what it can of a frame with some bits missing. True if any block's CRC passed.
+bool RS41_DecodeSlipped(RS41_Decoder_t *dec, const uint8_t *bits, uint16_t count, RS41_Slip_t *slip);
+#endif
+
+#endif // APP_RS41_H

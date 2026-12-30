@@ -88,9 +88,9 @@ The full register recipe, frame format and decoder details are documented in
 
 ## Building
 
-`arm-none-eabi-gcc` **10.3.1** is recommended (other versions may produce a
-binary that is too large for the 60 KB flash). On macOS, `brew install
-arm-none-eabi-gcc` works.
+`arm-none-eabi-gcc` **10.3.1** is recommended for the editions above (other
+versions may produce a binary that is too large for the 60 KB flash). On
+macOS, `brew install arm-none-eabi-gcc` works.
 
 ### APRS: four features, four switches
 
@@ -110,6 +110,17 @@ A PC gets the received packets parsed, one JSON object a line with `--json`:
 ```bash
 python3 utils/aprs_pc.py /dev/ttyUSB0 monitor --json
 ```
+
+### RS41 radiosondes
+
+**`make ENABLE_RS41=1`** adds a receiver for RS41 radiosondes (F + 9, 400 to
+406 MHz) and an APRS relay for their positions. It needs no change to the
+radio. It fits with gcc 16.2.0, with 2.5 KB to spare; 10.3.1 makes larger code
+and hasn't been tried with it since the receiver was rewritten. A current
+release is at [Arm's GNU Toolchain downloads](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads).
+In it: the side keys tune by 500 Hz, up and down by the step that `*` sets,
+0 to 6 go to 400 to 406 MHz, 7 and 8 change the page, F is the sound, and PTT
+switches the relay on and off.
 
 ```bash
 make                     # APRS edition — this is the default build
@@ -188,7 +199,16 @@ Under `utils/`:
   numbered test packets ([docs/APRS.md](docs/APRS.md)).
 - **`aprs_tones_test.c`** — checks the timing of `app/aprs_tones.c`, which sends the
   1200/2200 Hz tones ([docs/APRS.md](docs/APRS.md)).
+- **`rs41_log.py`** — shows and saves the serial log of a build with
+  `ENABLE_RS41_LOG=1` (signal figures, raw and decoded RS41 frames).
 - **`k5link.py`** — the cable and the packet parser that these share.
+- **`rs41_test.c`** — unlike the above, links `app/rs41.c` itself (it has no
+  MCU dependencies) rather than copying it. Builds a byte-correct RS41 test
+  frame (real sync header, STATUS/GPS_TIME/GPS_POS blocks with correct CRC16
+  and XOR scrambling) and runs it through the real decoder, also with bits missing:
+  ```bash
+  cc -Wall -o /tmp/rs41_test utils/rs41_test.c app/rs41.c -lm && /tmp/rs41_test
+  ```
 
 ## Documentation
 

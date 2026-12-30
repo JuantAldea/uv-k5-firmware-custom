@@ -1,7 +1,7 @@
 /* Sends numbered APRS packets for another receiver to decode (F + 9).
  *
  * A bench test for `make ENABLE_APRS_TX_TEST=1`, to find out how this radio
- * should send APRS. The packets are items, somebody else's position, from a made-up
+ * should send APRS. The packets are the item the RS41 relay sends, from a made-up
  * place, and say themselves how they were sent: "#12 TONES 66 P1" is number 12 with
  * APRS_SendTones() at level 66 and power 1, "#13 MODEM P1" the chip's own modem, as
  * the firmware sent before.
@@ -24,7 +24,7 @@
 #include <string.h>
 
 #include "aprs_tx_test.h"
-#include "aprs_minimal.h"   // before driver/bk4819.h: both define APRS_MAX_PACKET_SIZE
+#include "aprs_minimal.h"   // before driver/bk4819.h: see radiosonde.c
 #include "aprs_tones.h"
 #include "chFrScanner.h"
 #include "uart.h"

@@ -52,7 +52,8 @@ ENABLE_SCAN_RANGES              ?= 1
 #
 # A feature turns on what it can't do without: each _PC needs the one it is named
 # after. `make features` shows what a command line gives, without building it.
-# ENABLE_APRS=0 leaves out all of them.
+# ENABLE_APRS=0 leaves out all of them. ENABLE_RS41 below has no room for receiving
+# APRS, nor for messages.
 ENABLE_APRS                     ?= 1
 ENABLE_APRS_TX                  ?= $(ENABLE_APRS)
 ENABLE_APRS_RX                  ?= $(ENABLE_APRS)
@@ -88,12 +89,93 @@ ifeq ($(ENABLE_APRS_DIGI),1)
     # all-band image; ENABLE_AMATEUR_BAND_ONLY=1 still overflows by ~200 bytes.
     ENABLE_AM_FIX := 0
 endif
+# Receive and decode RS41 radiosonde telemetry (400-406 MHz GFSK) on its own
+# full-screen app, entered with KEY_9, plus a PTT-armed auto-relay of decoded
+# fixes out as an APRS Item (see APRS_BeaconItem in aprs_minimal.c). Off by
+# default.
+#
+# It receives through the BK4819's own FSK modem, so the radio needs no change.
+# (Until 2026-12-29 it sampled the discriminator on PA8, which needed a wire and
+# a capacitor from BK4819 pin 8.)
+#
+# Flash, measured 2026-12-29 with gcc 16.2.0: 58.9 KB of 60 (61440 bytes), 2.5 KB
+# free. This project's own 10.3.1 makes larger code and hasn't been tried since.
+#
+# Getting even this far took, in order: cutting the stock flags below
+# (~1.6KB); rewriting rs41.c's ECEF->lat/lon/heading math to pure integer/
+# fixed-point - isqrt64 + CORDIC atan2, see rs41.c - specifically to avoid
+# pulling in the Cortex-M0 software-float runtime (~3.2KB); dropping
+# ENABLE_APRS_RX plus RS41's own QR screen below (~4.3KB combined); the relay
+# feature itself plus its on-screen armed indicator; fixing a real
+# pre-existing bug that only shows up with ENABLE_BIG_FREQ=0 (ui/main.c -
+# `att` read outside the scope it was declared in, harmless until that macro
+# removed the only branch that happened to declare it first) rather than
+# just avoiding it - 124 bytes, for free, no feature cost beyond the large
+# frequency font; dropping ENABLE_APRS_MSG below (APRS's own free-text
+# message send/recall, nothing RS41-specific - ~840 bytes, the single
+# biggest cut here); and finally trimming the CORDIC table from the
+# already-reduced 22 iterations down to 20 (~11.6m worst-case lat/lon error
+# instead of ~3.3m - still under APRS's own ~18m wire-format resolution, but
+# with less room than 22+ iterations gave; see the CORDIC_ITERS comment in
+# rs41.c, and raise it back first if this build ever gets a few bytes back).
+#
+# If you don't need the relay, `make ENABLE_RS41=1 ENABLE_RS41_RELAY=0`
+# builds a decode-only monitor with 552 more bytes to spare - see the
+# ENABLE_RS41_RELAY comment below for why that's worth doing even when flash
+# isn't the concern.
+# RS41's "scan to open geo: link" QR-code screen (KEY_9 inside the app).
+# Off by default even when ENABLE_RS41=1 - the ~1.3KB from miniqr.c plus the
+# render code in radiosonde.c is real flash the amateur-band image doesn't
+# have to spare (see the ENABLE_RS41 comment above).
+ENABLE_RS41_QR                  ?= 0
+
+# Bench test, which found the settings the Sonde app receives with: replaces it
+# (F + 9) with app/rs41_modem_test.c, which compares several and counts what each
+# catches. Only receives. `make ENABLE_RS41_MODEM_TEST=1` is enough; it turns on
+# ENABLE_RS41 itself. NEVER SHIP a build with this on.
+ENABLE_RS41_MODEM_TEST          ?= 0
+# Serial log of what the Sonde screen receives, for utils/rs41_log.py: signal
+# figures once a second, every frame raw and decoded. Transmit only, on the
+# programming cable. Off by default for its flash; the modem test needs it.
+ENABLE_RS41_LOG                 ?= 0
+ifeq ($(ENABLE_RS41_MODEM_TEST),1)
+    ENABLE_RS41 := 1
+    ENABLE_RS41_LOG := 1
+endif
+# Auto-relay a decoded fix out over APRS (PTT arms/disarms it - see
+# APP_RunRadiosonde in radiosonde.c and APRS_BeaconItem in aprs_minimal.c).
+# On by default whenever ENABLE_RS41=1, since that's the point of this
+# firmware; `make ENABLE_RS41=1 ENABLE_RS41_RELAY=0` builds a decode-only
+# radiosonde monitor instead, for two real reasons, not just the ~400-450
+# bytes it saves (APRS_BeaconItem alone is 356 bytes, non-LTO measured):
+# receiving RS41 telemetry needs no licence, but transmitting it over APRS
+# does, so this lets an unlicensed listener leave the transmit path out
+# entirely rather than just trusting the PTT-armed gate never to fire.
+# Dev/test aid: KEY_9 injects a fixed, obviously-fake fix (sonde ID
+# "TEST0001", 45.000000N/93.000000W, 10000.00m) straight into the decoder's
+# output and relays it immediately - bypassing the PTT-armed gate and the
+# 30s cooldown (it's a deliberate one-shot action, like the stock firmware's
+# own menu "Send"/"BEACON" items, not an automatic transmission) - so the
+# whole decode->relay->APRS pipeline can be verified without a real RS41
+# signal. Still requires a real callsign (APRS_Configured()); still sets the
+# cooldown afterward so repeated presses can't spam the channel. Off by
+# default. NEVER SHIP A BUILD WITH THIS ON - this is for bench-testing this
+# firmware itself, not for use in the field. Needs ENABLE_RS41_RELAY=1, and
+# takes over KEY_9 from ENABLE_RS41_QR if both are somehow on (QR wins).
+ENABLE_RS41_RELAY_TEST          ?= 0
+# In that build, a decoded sonde is relayed this many seconds after its frame, 1 to 9,
+# counted down on the screen, not at once: the RT-950 PRO that sends the RS41 frame has
+# to be back on its APRS screen to receive the relay.
+RS41_RELAY_TEST_WAIT            ?= 8
 # The power of all APRS packets, for a receiver on the same table, whatever the VFO is
 # set to: 3 to 7 as on the ENABLE_APRS_TX_TEST screen (docs/APRS.md), where 7 is the
 # lowest normal power. They also go without a digipeater path then, so that nothing
 # repeats them. 0 = normal: the VFO's own power, with the path. Talking (PTT on the main
 # screen) always uses the VFO's own. 5 is the least an RT-950 PRO decoded on 2 m
-# (2026-12-30).
+# (2026-12-30), so the relay's bench test starts with that.
+ifeq ($(ENABLE_RS41_RELAY_TEST),1)
+APRS_BENCH_POWER                ?= 5
+endif
 APRS_BENCH_POWER                ?= 0
 # Bench test: F + 9 opens a screen that sends numbered APRS packets while PTT is
 # held, for another receiver to decode, with real 1200/2200 Hz tones or with the
@@ -102,18 +184,39 @@ APRS_BENCH_POWER                ?= 0
 # 144.800 in Europe. The frequency is in units of 10 Hz; the screen can change it.
 # A PC can open the screen and send from it too: utils/aprs_test.py.
 # `make ENABLE_APRS_TX_TEST=1` does it all; to make room, and for a quiet table, it
-# leaves out receiving, messages, the automatic beacon, and the PC's normal APRS and
-# remote control commands.
+# leaves out receiving, messages, the automatic beacon, the PC's normal APRS and
+# remote control commands, and RS41.
 # NEVER SHIP a build with this on.
 ENABLE_APRS_TX_TEST             ?= 0
 APRS_TX_TEST_FREQUENCY          ?= 14490000
+ENABLE_RS41_RELAY               ?= 0
+ENABLE_RS41                     ?= 0
 ifeq ($(ENABLE_APRS_TX_TEST),1)
+    ENABLE_RS41 := 0
     ENABLE_APRS_TX := 1
     ENABLE_APRS_RX := 0
     ENABLE_APRS_MSG := 0
     ENABLE_APRS_TX_PC := 0
     ENABLE_APRS_RX_PC := 0
     ENABLE_UART_RC := 0
+endif
+ifeq ($(ENABLE_RS41),1)
+    ENABLE_RS41_RELAY := 1
+    ENABLE_AM_FIX := 0
+    ENABLE_RSSI_BAR := 0
+    ENABLE_UART_RC := 0
+    ENABLE_SCAN_RANGES := 0
+    ENABLE_FEAT_F4HWN_NARROWER := 0
+    ENABLE_COPY_CHAN_TO_VFO := 0
+    ENABLE_SQUELCH_MORE_SENSITIVE := 0
+    ENABLE_FEAT_F4HWN_CTR := 0
+    ENABLE_FLASHLIGHT := 0
+    ENABLE_WIDE_RX := 0
+    ENABLE_FEAT_F4HWN_CA := 0
+    ENABLE_FEAT_F4HWN_INV := 0
+    ENABLE_APRS_RX := 0
+    ENABLE_APRS_MSG := 0
+    ENABLE_BIG_FREQ := 0
 endif
 
 # $(call needs,A,B): with A on, B is turned on too, unless the command line has it off
@@ -125,6 +228,7 @@ $$(error $(1)=1 needs $(2)=1)
 endif
 endif
 endef
+$(eval $(call needs,ENABLE_RS41_RELAY,ENABLE_APRS_TX))
 $(eval $(call needs,ENABLE_APRS_TX_PC,ENABLE_APRS_TX))
 $(eval $(call needs,ENABLE_APRS_TX_PC,ENABLE_UART))
 $(eval $(call needs,ENABLE_APRS_RX_PC,ENABLE_APRS_RX))
@@ -294,6 +398,20 @@ ifeq ($(ENABLE_APRS_TX),1)
 endif
 ifeq ($(ENABLE_APRS_TX_TEST),1)
 	OBJS += app/aprs_tx_test.o
+endif
+ifeq ($(ENABLE_RS41),1)
+	OBJS += app/rs41.o
+ifeq ($(ENABLE_RS41_MODEM_TEST),1)
+	OBJS += app/rs41_modem_test.o
+else
+	OBJS += app/radiosonde.o
+endif
+endif
+ifeq ($(ENABLE_RS41_LOG),1)
+	OBJS += app/rs41_log.o
+endif
+ifeq ($(ENABLE_RS41_QR),1)
+	OBJS += app/miniqr.o
 endif
 OBJS += audio.o
 OBJS += bitmaps.o
@@ -545,6 +663,24 @@ endif
 ifeq ($(ENABLE_APRS_TX_TEST),1)
 	CFLAGS  += -DENABLE_APRS_TX_TEST -DAPRS_TX_TEST_FREQUENCY=$(APRS_TX_TEST_FREQUENCY)u
 endif
+ifeq ($(ENABLE_RS41),1)
+	CFLAGS  += -DENABLE_RS41
+endif
+ifeq ($(ENABLE_RS41_LOG),1)
+	CFLAGS  += -DENABLE_RS41_LOG
+endif
+ifeq ($(ENABLE_RS41_MODEM_TEST),1)
+	CFLAGS  += -DENABLE_RS41_MODEM_TEST
+endif
+ifeq ($(ENABLE_RS41_RELAY),1)
+	CFLAGS  += -DENABLE_RS41_RELAY
+endif
+ifeq ($(ENABLE_RS41_RELAY_TEST),1)
+	CFLAGS  += -DENABLE_RS41_RELAY_TEST -DRS41_RELAY_TEST_WAIT=$(RS41_RELAY_TEST_WAIT)u
+endif
+ifeq ($(ENABLE_RS41_QR),1)
+	CFLAGS  += -DENABLE_RS41_QR
+endif
 ifeq ($(ENABLE_AM_FIX_SHOW_DATA),1)
 	CFLAGS  += -DENABLE_AM_FIX_SHOW_DATA
 endif
@@ -749,14 +885,19 @@ bsp/dp32g030/%.h: hardware/dp32g030/%.def
 
 -include $(DEPS)
 
-# What a command line gives: make features ENABLE_APRS_TX=0 ...
+# The RS41 and APRS test objects are only in OBJS when their flags are on, so a
+# plain `make clean` would leave them behind, built with the old flags.
+RS41_OBJS = app/rs41.o app/radiosonde.o app/rs41_log.o app/rs41_modem_test.o app/miniqr.o
+RS41_OBJS += app/aprs_tx_test.o
+
+# What a command line gives: make features ENABLE_RS41=1 ...
 FEATURES = APRS_TX APRS_RX APRS_TX_PC APRS_RX_PC
 .PHONY: features
 features:
 	@$(foreach f,$(FEATURES),echo "ENABLE_$(f) = $(ENABLE_$(f))";)
 
 clean:
-	$(RM) $(call FixPath, $(TARGET).bin $(TARGET).packed.bin $(TARGET) $(OBJS) $(DEPS) app/aprs_tx_test.o app/aprs_tx_test.d)
+	$(RM) $(call FixPath, $(TARGET).bin $(TARGET).packed.bin $(TARGET) $(OBJS) $(DEPS) $(RS41_OBJS) $(RS41_OBJS:.o=.d))
 
 doxygen:
 	doxygen

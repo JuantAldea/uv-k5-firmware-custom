@@ -51,6 +51,12 @@ bool APRS_TookRadio(void);
 void APRS_RxCounts(uint16_t *captures, uint16_t *decoded);
 #endif
 
+#ifdef ENABLE_RS41_RELAY
+// Report a third party's position (name, up to 9 chars) as an APRS Item -
+// used to relay a decoded radiosonde fix without claiming it as our own.
+void APRS_BeaconItem(const char *name, int32_t lat_udeg, int32_t lon_udeg, int32_t alt_cm);
+#endif
+
 #ifdef ENABLE_APRS_TX_TEST
 #define APRS_TEST_COMMENT_MAX 23u   // " #999 TONES 99 P7 +0.5%"
 uint16_t APRS_SendTestPacket(const char *comment, uint8_t level, uint32_t clock_hz);
