@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "aprs_minimal.h"
+#include "aprs_tones.h"
 #include "app.h"
 #include "../audio.h"
 #include "../functions.h"
@@ -81,17 +82,10 @@ static void AX25_EncodeAddress(const char *callsign, uint8_t ssid, bool last, ui
 }
 
 // ---------------------------------------------------------------------------
-// Bell 202 TX via the BK4819 hardware FSK engine.
-//
-// The modem clocks the bits out itself (no software bit timing), but it knows
-// nothing about AX.25/HDLC, so the full on-air bitstream - flags, bit
-// stuffing, NRZI - is prepared in software and pushed through the FSK FIFO
-// as raw bytes (engine CRC and scrambler disabled).
-//
-// Register recipe: this repo's proven MDC1200 TX sequence + the Bell 202
-// tone setup from gvJaime/uv-k5-firmware-aprs (tone1 forced to 2200 Hz on
-// top of the FFSK 1200/1800 TX mode) + kamilsss655's deviation and
-// TX-filter measurements.
+// Bell 202 TX: the on-air bitstream - flags, bit stuffing, NRZI - is prepared
+// here, and app/aprs_tones.c sends it with real 1200/2200 Hz tones. Until
+// 2026-12-30 it went through the BK4819's own modem, which only has 1200/1800 Hz:
+// an RT-950 PRO decoded none of those packets and all of these.
 // ---------------------------------------------------------------------------
 
 #define HDLC_BUF_SIZE    240u  // TX: encoded bitstream; RX: raw capture (shared, never simultaneous)
@@ -112,7 +106,7 @@ static void HDLC_PutBit(hdlc_writer_t *w, bool bit)
     if (!bit)
         w->level ^= 1;  // NRZI: 0 = transition, 1 = no change
     if (w->level)
-        w->buf[w->bits >> 3] |= 0x80u >> (w->bits & 7u);  // modem shifts MSB first
+        w->buf[w->bits >> 3] |= 0x80u >> (w->bits & 7u);  // MSB first, as the modem receives
     w->bits++;
 }
 
@@ -134,7 +128,8 @@ static void HDLC_PutByte(hdlc_writer_t *w, uint8_t b, bool stuff)
 
 static uint8_t gHdlcBuf[HDLC_BUF_SIZE];
 
-static void APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
+// The frame as line levels in gHdlcBuf. Returns the number of bits.
+static uint16_t APRS_EncodeLine(const uint8_t *frame, uint16_t frame_len)
 {
     uint16_t i;
 
@@ -148,15 +143,20 @@ static void APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
     for (i = 0; i < HDLC_TAIL_FLAGS; i++)
         HDLC_PutByte(&w, 0x7E, false);
 
-    uint16_t nbytes = (w.bits + 7u) / 8u;
+    return w.bits;
+}
+
+#ifdef ENABLE_APRS_TX_TEST
+// Sends gHdlcBuf with the chip's modem, as this firmware did before: only for the
+// test image, to compare. The transmitter must be keyed. The register recipe is this
+// repo's MDC1200 TX sequence + the tone setup from gvJaime/uv-k5-firmware-aprs +
+// kamilsss655's deviation and TX-filter measurements.
+static void APRS_SendModem(uint16_t bits)
+{
+    uint16_t i;
+    uint16_t nbytes = (bits + 7u) / 8u;
     if (nbytes & 1u)
         nbytes++;  // FIFO takes 16-bit words
-
-    // Key TX using the normal radio TX path (PA, frequency, timers).
-    RADIO_PrepareTX();
-    if (gCurrentFunction != FUNCTION_TRANSMIT) {
-        return;
-    }
 
     BK4819_SetAF(BK4819_AF_MUTE);
 
@@ -217,13 +217,67 @@ static void APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
     // 1200 baud -> 6.67 ms/byte; preamble(6) + sync(4) + payload, plus margin.
     SYSTEM_DelayMs(((10u + (uint32_t)nbytes) * 20u) / 3u + 100u);
 
-    // Tear down the modem and unkey.
+    // Tear down the modem.
     BK4819_WriteRegister(BK4819_REG_59, 0x0068);
     BK4819_WriteRegister(BK4819_REG_70, 0x0000);
     BK4819_WriteRegister(BK4819_REG_58, 0x0000);
     BK4819_WriteRegister(BK4819_REG_40, dev_val);
     BK4819_WriteRegister(BK4819_REG_2B, filt_val);
     BK4819_WriteRegister(BK4819_REG_51, css_val);
+}
+#endif // ENABLE_APRS_TX_TEST
+
+// Sends gHdlcBuf with real 1200/2200 Hz tones: see APRS_SendTones(), whose result
+// this returns. The transmitter must be keyed.
+static uint16_t APRS_SendLine(uint16_t bits, uint8_t level, uint32_t clock_hz)
+{
+    const uint16_t css_val  = BK4819_ReadRegister(BK4819_REG_51);
+    const uint16_t dev_val  = BK4819_ReadRegister(BK4819_REG_40);
+    const uint16_t filt_val = BK4819_ReadRegister(BK4819_REG_2B);
+    BK4819_WriteRegister(BK4819_REG_51, 0);                            // CTCSS/CDCSS off
+    BK4819_WriteRegister(BK4819_REG_40, (dev_val & 0xF000u) | 1200u);  // base deviation
+    BK4819_WriteRegister(BK4819_REG_2B, (1u << 2) | (1u << 0));        // TX HPF300 and pre-emphasis off
+
+    const uint16_t late_us = APRS_SendTones(gHdlcBuf, bits, level, clock_hz);
+
+    BK4819_WriteRegister(BK4819_REG_40, dev_val);
+    BK4819_WriteRegister(BK4819_REG_2B, filt_val);
+    BK4819_WriteRegister(BK4819_REG_51, css_val);
+    return late_us;
+}
+
+// Keys up through the normal radio TX path (PA, frequency, timers).
+static void APRS_KeyUp(void)
+{
+#ifdef APRS_BENCH_POWER
+    // For a receiver on the same table: a part of the lowest normal power's bias,
+    // whatever the VFO is set to. On both, since RADIO_PrepareTX() picks one.
+    uint8_t own[2];
+    for (uint8_t i = 0; i < 2; i++) {
+        VFO_Info_t low   = gEeprom.VfoInfo[i];
+        low.OUTPUT_POWER = OUTPUT_POWER_LOW1;
+        RADIO_ConfigureSquelchAndOutputPower(&low);
+        own[i] = gEeprom.VfoInfo[i].TXP_CalculatedSetting;
+        gEeprom.VfoInfo[i].TXP_CalculatedSetting = (uint8_t)(low.TXP_CalculatedSetting * (APRS_BENCH_POWER - 3u) / 4u);
+    }
+#endif
+    RADIO_PrepareTX();
+#ifdef APRS_BENCH_POWER
+    for (uint8_t i = 0; i < 2; i++)
+        gEeprom.VfoInfo[i].TXP_CalculatedSetting = own[i];
+#endif
+}
+
+static void APRS_TransmitBell202(const uint8_t *frame, uint16_t frame_len)
+{
+    const uint16_t bits = APRS_EncodeLine(frame, frame_len);
+
+    APRS_KeyUp();
+    if (gCurrentFunction != FUNCTION_TRANSMIT) {
+        return;
+    }
+
+    APRS_SendLine(bits, APRS_TONES_LEVEL, SYSTEM_ClockHz());
 
     APP_EndTransmission();
     FUNCTION_Select(FUNCTION_FOREGROUND);
@@ -283,9 +337,14 @@ static uint16_t APRS_BuildHeader(uint8_t *frame)
 
     uint16_t idx = 0;
     AX25_EncodeAddress(APRS_TOCALL, 0, false, &frame[idx]); idx += 7;
+#ifdef APRS_BENCH_POWER
+    // No path: no digipeater should repeat what is sent on a table
+    AX25_EncodeAddress(src, gEeprom.APRS_SSID & 0x0F, true, &frame[idx]); idx += 7;
+#else
     AX25_EncodeAddress(src, gEeprom.APRS_SSID & 0x0F, false, &frame[idx]); idx += 7;
     AX25_EncodeAddress("WIDE1", 1, false, &frame[idx]); idx += 7;
     AX25_EncodeAddress("WIDE2", 1, true,  &frame[idx]); idx += 7;
+#endif
     frame[idx++] = 0x03; // Control: UI frame
     frame[idx++] = 0xF0; // PID: no layer 3
     return idx;
@@ -930,10 +989,8 @@ static void APRS_ShowFrame(const uint8_t *frame, uint16_t len)
 // frame byte-for-byte the same length, so it is retransmitted in place with
 // only the FCS recomputed - no second frame buffer beyond the queued copy.
 //
-// Not built into shipped images: this radio transmits FFSK 1200/1800 rather
-// than Bell 202 1200/2200, so a repeat is decodable by software modems but not
-// by a hardware TNC. Useful inside a group running this firmware; not a
-// substitute for real infrastructure.
+// Not built into shipped images. Useful inside a group; not a substitute for real
+// infrastructure.
 // ---------------------------------------------------------------------------
 bool gAPRS_DIGI;                    // runtime on/off, persisted at EEPROM State[14]
 
@@ -1311,7 +1368,7 @@ void APRS_TransmitNow(void)
 
     gAPRSState = APRS_STATE_TRANSMITTING;
 
-    APRS_StopListening();  // TX reuses the modem and the capture buffer
+    APRS_StopListening();  // TX reuses the tone generator and the capture buffer
 
     APRS_TransmitBeacon();
 
@@ -1328,6 +1385,79 @@ void APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg)
     APRS_TransmitBeaconCoords(lat_udeg, lon_udeg);
     gAPRSState = APRS_STATE_WAITING;
 }
+
+#ifdef ENABLE_APRS_TX_TEST
+// A third party's position as an APRS Item, not a plain position beacon: this
+// station isn't at (lat,lon), so claiming "!" (my position) would be wrong.
+// Symbol is the primary-table balloon ('O'); altitude rides in the standard
+// "/A=NNNNNN" (feet) comment extension.
+#define APRS_ITEM_MAX (1u + 9u + 1u + 21u + 9u)
+
+static uint16_t APRS_BuildItem(uint8_t *out, const char *name, int32_t lat_udeg, int32_t lon_udeg, int32_t alt_cm)
+{
+    uint16_t idx = 0;
+
+    out[idx++] = ')';
+    for (uint8_t i = 0; i < 9 && name[i]; i++)
+        out[idx++] = (uint8_t)name[i];
+    out[idx++] = '!';
+
+    int32_t v; char hemi;
+    v = lat_udeg; hemi = 'N';
+    if (v < 0) { v = -v; hemi = 'S'; }
+    idx += APRS_PosDigits(&out[idx], (uint32_t)v, 0);
+    out[idx++] = (uint8_t)hemi;
+    out[idx++] = '/';  // primary symbol table
+    v = lon_udeg; hemi = 'E';
+    if (v < 0) { v = -v; hemi = 'W'; }
+    idx += APRS_PosDigits(&out[idx], (uint32_t)v, 1);
+    out[idx++] = (uint8_t)hemi;
+    out[idx++] = 'O';  // balloon
+
+    // /A=NNNNNN - altitude in feet, clamped to the field's 6 digits.
+    // 1cm = 0.0328084ft = 32808/1000000 - caught 10x high (/100000) by the
+    // host-side frame test; verify the printed value, not just the format.
+    int64_t feet = ((int64_t)alt_cm * 32808) / 1000000;
+    if (feet < 0) feet = 0;
+    if (feet > 999999) feet = 999999;
+    out[idx++] = '/'; out[idx++] = 'A'; out[idx++] = '=';
+    for (int32_t d = 100000; d >= 1; d /= 10)
+        out[idx++] = (uint8_t)('0' + (feet / d) % 10);
+
+    return idx;
+}
+#endif
+
+#ifdef ENABLE_APRS_TX_TEST
+// One packet of app/aprs_tx_test.c, on a transmitter it has keyed. An
+// item from a made-up place, without a digipeater path: nothing should
+// repeat a test. `level` 0 is the chip's modem, otherwise see APRS_SendTones(),
+// whose result this returns.
+uint16_t APRS_SendTestPacket(const char *comment, uint8_t level, uint32_t clock_hz)
+{
+    uint8_t  frame[7*2 + 2 + APRS_ITEM_MAX + APRS_TEST_COMMENT_MAX + 2];
+    uint16_t idx = 0;
+
+    AX25_EncodeAddress(APRS_TOCALL, 0, false, &frame[idx]); idx += 7;
+    AX25_EncodeAddress(gEeprom.APRS_CALLSIGN, gEeprom.APRS_SSID & 0x0F, true, &frame[idx]); idx += 7;
+    frame[idx++] = 0x03; // Control: UI frame
+    frame[idx++] = 0xF0; // PID: no layer 3
+    idx += APRS_BuildItem(&frame[idx], "TEST0001", 45000000, -93000000, 1000000);  // 45 N 93 W 10000 m
+    for (uint8_t i = 0; i < APRS_TEST_COMMENT_MAX && comment[i]; i++)
+        frame[idx++] = (uint8_t)comment[i];
+
+    const uint16_t fcs = AX25_CalculateFCS(frame, idx);
+    frame[idx++] = (uint8_t)(fcs & 0xFF);
+    frame[idx++] = (uint8_t)((fcs >> 8) & 0xFF);
+
+    const uint16_t bits = APRS_EncodeLine(frame, idx);
+    if (level == 0) {
+        APRS_SendModem(bits);
+        return 0;
+    }
+    return APRS_SendLine(bits, level, clock_hz);
+}
+#endif // ENABLE_APRS_TX_TEST
 
 // ":ADDRESSEE:text" - addressee is always padded to exactly 9 characters, as
 // every decoder (and the APRS spec) requires. Shared by the menu "Send" item
@@ -1443,12 +1573,14 @@ void APRS_Task(void)
             }
         }
 #endif
+#ifndef ENABLE_APRS_TX_TEST   // at normal power, beside a receiver on a table
         // Automatic position beacon at the configured interval (keep-alive).
         if (gBeaconCountdown_500ms > 0 && --gBeaconCountdown_500ms == 0) {
             gBeaconCountdown_500ms = (uint16_t)gEeprom.APRS_INTERVAL * 120u;
             APRS_TransmitNow();  // -> WAITING; RX re-arms after the cooldown
             return;
         }
+#endif
 #ifdef ENABLE_APRS_RX
         if (!gRxArmed) {
             APRS_RxArm();

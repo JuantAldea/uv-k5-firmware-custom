@@ -48,9 +48,9 @@ ENABLE_APRS_RX                  ?= 1
 # Write and send a free-text APRS message ("MsgTo"/"Msg"/"Send" in the menu), and
 # show the last one received again ("RdMsg"). 0.8 KB.
 ENABLE_APRS_MSG                 ?= 1
-# Fill-in digipeater. OFF for shipped images on purpose: this radio transmits
-# FFSK 1200/1800, not Bell 202, so repeats are decodable by software modems but
-# not by hardware TNCs — fine for a closed group, not for public infrastructure.
+# Fill-in digipeater. OFF for shipped images on purpose: it adds traffic to a shared
+# channel. (Until 2026-12-30 the radio sent 1200/1800 Hz, which hardware TNCs don't
+# decode; now it sends the real 1200/2200 Hz. The digipeater wasn't tried since.)
 # Build your own with: make ENABLE_APRS_DIGI=1 (all-band only, see below).
 ENABLE_APRS_DIGI                ?= 0
 # Throwaway diagnostic build: shows the live BK4819 voice-amplitude reading on
@@ -73,6 +73,31 @@ ifeq ($(ENABLE_APRS_DIGI),1)
     # useful thing on a radio dedicated to packet. Even then it only fits the
     # all-band image; ENABLE_AMATEUR_BAND_ONLY=1 still overflows by ~200 bytes.
     ENABLE_AM_FIX := 0
+endif
+# The power of all APRS packets, for a receiver on the same table, whatever the VFO is
+# set to: 3 to 7 as on the ENABLE_APRS_TX_TEST screen (docs/APRS.md), where 7 is the
+# lowest normal power. They also go without a digipeater path then, so that nothing
+# repeats them. 0 = normal: the VFO's own power, with the path. Talking (PTT on the main
+# screen) always uses the VFO's own. 5 is the least an RT-950 PRO decoded on 2 m
+# (2026-12-30).
+APRS_BENCH_POWER                ?= 0
+# Bench test: F + 9 opens a screen that sends numbered APRS packets while PTT is
+# held, for another receiver to decode, with real 1200/2200 Hz tones or with the
+# chip's modem as the firmware did before: see app/aprs_tx_test.c. The packets are
+# made up, so keep them off the live APRS channels: 144.390 MHz in North America,
+# 144.800 in Europe. The frequency is in units of 10 Hz; the screen can change it.
+# A PC can open the screen and send from it too: utils/aprs_test.py.
+# `make ENABLE_APRS_TX_TEST=1` does it all; to make room, and for a quiet table, it
+# leaves out receiving, messages, the automatic beacon, and the PC's normal APRS and
+# remote control commands.
+# NEVER SHIP a build with this on.
+ENABLE_APRS_TX_TEST             ?= 0
+APRS_TX_TEST_FREQUENCY          ?= 14490000
+ifeq ($(ENABLE_APRS_TX_TEST),1)
+    ENABLE_APRS := 1
+    ENABLE_APRS_RX := 0
+    ENABLE_APRS_MSG := 0
+    ENABLE_UART_RC := 0
 endif
 ifeq ($(ENABLE_AMATEUR_BAND_ONLY),1)
     # The amateur image is 76 bytes short of holding the RdMsg message slot
@@ -224,8 +249,11 @@ ifeq ($(ENABLE_AM_FIX), 1)
 	OBJS += am_fix.o
 endif
 ifeq ($(ENABLE_APRS),1)
-	OBJS += app/aprs_minimal.o
+	OBJS += app/aprs_minimal.o app/aprs_tones.o
 	OBJS += driver/crc.o
+endif
+ifeq ($(ENABLE_APRS_TX_TEST),1)
+	OBJS += app/aprs_tx_test.o
 endif
 OBJS += audio.o
 OBJS += bitmaps.o
@@ -459,6 +487,15 @@ endif
 ifeq ($(ENABLE_APRS_ACOUSTIC),1)
 	CFLAGS  += -DENABLE_APRS_ACOUSTIC
 endif
+ifneq ($(APRS_BENCH_POWER),0)
+ifeq ($(filter $(APRS_BENCH_POWER),3 4 5 6 7),)
+$(error APRS_BENCH_POWER is 0 or 3 to 7)
+endif
+	CFLAGS  += -DAPRS_BENCH_POWER=$(APRS_BENCH_POWER)u
+endif
+ifeq ($(ENABLE_APRS_TX_TEST),1)
+	CFLAGS  += -DENABLE_APRS_TX_TEST -DAPRS_TX_TEST_FREQUENCY=$(APRS_TX_TEST_FREQUENCY)u
+endif
 ifeq ($(ENABLE_AM_FIX_SHOW_DATA),1)
 	CFLAGS  += -DENABLE_AM_FIX_SHOW_DATA
 endif
@@ -664,7 +701,7 @@ bsp/dp32g030/%.h: hardware/dp32g030/%.def
 -include $(DEPS)
 
 clean:
-	$(RM) $(call FixPath, $(TARGET).bin $(TARGET).packed.bin $(TARGET) $(OBJS) $(DEPS))
+	$(RM) $(call FixPath, $(TARGET).bin $(TARGET).packed.bin $(TARGET) $(OBJS) $(DEPS) app/aprs_tx_test.o app/aprs_tx_test.d)
 
 doxygen:
 	doxygen

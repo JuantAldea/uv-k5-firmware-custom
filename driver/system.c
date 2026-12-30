@@ -24,6 +24,15 @@ void SYSTEM_DelayMs(uint32_t Delay)
     SYSTICK_DelayUs(Delay * 1000);
 }
 
+// What the 48 MHz oscillator, which isn't a crystal, really runs at, as measured in
+// the factory. Just 48 MHz if the bootloader hasn't left that figure in the register.
+uint32_t SYSTEM_ClockHz(void)
+{
+    const uint32_t delta = SYSCON_RC_FREQ_DELTA;
+    const uint32_t hz    = (delta & SYSCON_RC_FREQ_DELTA_RCHF_DELTA_MASK) >> SYSCON_RC_FREQ_DELTA_RCHF_DELTA_SHIFT;
+    return (delta & SYSCON_RC_FREQ_DELTA_RCHF_SIG_MASK) ? 48000000u + hz : 48000000u - hz;
+}
+
 void SYSTEM_ConfigureClocks(void)
 {
     // Set source clock from external crystal

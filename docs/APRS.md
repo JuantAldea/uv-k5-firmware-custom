@@ -23,30 +23,82 @@ Verified on-air between two UV-K5s and against the live 144.800 MHz network.
 
 ## Compatibility: which receivers decode our transmissions
 
-Read this before expecting a Kenwood or Yaesu with a built-in TNC to copy you.
+Since 2026-12-30 the radio sends real Bell 202 tones, 1200/2200 Hz: the processor
+switches the BK4819's tone generator between them at every bit (`app/aprs_tones.c`).
 
-The radio's BK4819 chip generates the packet tones in its own FSK modem, and that
-modem offers only two FFSK tone pairs — 1200/1800 Hz or 1200/2400 Hz. Bell 202,
-which APRS uses, needs 1200/**2200** Hz. This firmware transmits **1200/1800**:
-measured on air with an SDR capture (mark ≈ 1200 Hz, space ≈ 1800 Hz, equal
-deviation). The 1200/2400 mode was tried and is unusable — no 2400 Hz tone
-appears at all.
-
-That 400 Hz space-tone error is tolerated by software/DSP demodulators, but not
-by hardware TNCs:
-
-| Decodes us | Does not decode us |
-|---|---|
-| This firmware's own RX (UV-K5 ↔ UV-K5) | Radios with a built-in hardware TNC: Kenwood TH-D7x / D74 / **D75**, Yaesu sets with an internal TNC |
-| Dire Wolf, APRSDroid, soundcard/DSP TNCs | |
-| Software digipeaters and igates — so beacons **do** reach aprs.fi | |
-
-**Receiving is unaffected**: the radio decodes standard Bell 202 traffic from
-everybody, including those radios.
-
-Fixing this means generating the two tones in software (switching every 833 µs)
-instead of using the chip's modem. Tracked in
+Before that it used the chip's own FSK modem, which only has 1200/1800 Hz (its
+1200/2400 Hz mode produced no 2400 Hz tone at all). Software demodulators such as Dire
+Wolf and this firmware's own receiver took those packets, but hardware TNCs didn't,
+and neither did an RT-950 PRO: see the results below. This was
 [issue #1](https://github.com/bcanata/uv-k5-firmware-ta1js/issues/1).
+
+| Receiver | New tones |
+|---|---|
+| RT-950 PRO (ferrite 0.9.18) | decodes them, tested on the air |
+| Another UV-K5 with this firmware | should, since it receives standard APRS stations; not tested |
+| Kenwood TH-D7x / D74 / D75, Yaesu with an internal TNC | the tones are now the standard ones; not tested |
+
+**Receiving** hasn't changed: the radio decodes standard Bell 202 traffic.
+
+### Test build: which tones does a receiver decode?
+
+`make ENABLE_APRS_TX_TEST=1` gives an image whose F + 9 opens a sender of
+made-up, numbered packets: item `TEST0001`, a balloon at 45 N 93 W, 10000 m, with
+no digipeater path. The packet's comment says how it was sent, such as
+`#12 TONES 66 P1`. It is for the bench only: use a dummy load or the lowest power,
+and a frequency away from the live APRS channels.
+
+| Key | |
+|---|---|
+| PTT, held | a packet at once, then one every 4 s |
+| MENU | real 1200/2200 Hz tones, or the chip's modem as the firmware used before |
+| `*` | level of the tones (their deviation): 48, 66, 96 |
+| side keys | trim the clock that times the tones' bits, 0.5% a press |
+| UP / DOWN | power 1 to 7: see below |
+| six digits | frequency in kHz (`144900`); starts at `APRS_TX_TEST_FREQUENCY` |
+| EXIT | leave |
+
+A PC can do it instead, over the programming cable. The script opens the screen
+from the radio's main one, sends one packet at a time, at power 1 unless told
+otherwise, and prints each with the time, to compare with what the receiver shows:
+
+```bash
+python3 utils/aprs_test.py /dev/ttyUSB0 --status
+python3 utils/aprs_test.py /dev/ttyUSB0 --freq 144.9 --tones 48,66,96,modem --count 5
+python3 utils/aprs_test.py /dev/ttyUSB0 --power 1,2,3 --count 3
+```
+
+If the radio refuses to transmit, the script says why. The PC's normal APRS and
+remote control commands are left out of this build.
+
+How strong the power levels are was measured on 402.5 MHz only, at a receiver
+without an antenna on the same table. 2 m is weaker: on 144.900 MHz the spectrum of
+an RT-950 PRO showed the packets from power 5 on, and nothing at 1 to 4. At power 5
+it got them at -42 to -49 dBm and decoded five of five (TONES 66, no trim).
+
+| Power | Amplifier | There |
+|---|---|---|
+| 1, 2 | off: only what leaks through | -86, -78 dBm |
+| 3 | on, without bias | -46 dBm |
+| 4, 5, 6 | a quarter, half, three quarters of 7's bias | -46, -42 dBm, not measured |
+| 7 | the radio's lowest normal power, LOW1 | -12 dBm, too much for it |
+
+It needs a callsign in the menu's `Call`. The tones' bits are timed by the
+processor, whose oscillator isn't a crystal. `CLOCK` shows the speed the sender
+goes by, in kHz; exactly 48000 may mean that the factory's measurement isn't
+available. If nothing decodes, try the side keys. The modem doesn't depend on it.
+
+On the air so far, on 144.900 MHz to an RT-950 PRO running ferrite 0.9.18 (2026-12-30):
+
+| Power | At the RT-950 | Real tones (66) | Chip's modem |
+|---|---|---|---|
+| 5 | -42 to -49 dBm | 10 of 10 decoded | 0 of 5 |
+| 4 | about -55 dBm, squelch mostly closed | 0 of 5 | 0 of 5 |
+
+`APRS_BENCH_POWER=3` to `7` makes any other image send every APRS packet, the automatic
+beacon too, at that power of the table above, whatever the VFO is set to, and without a
+digipeater path, so that nothing repeats it. Talking (PTT on the main screen) still uses
+the VFO's own power. For the bench only.
 
 ## Building
 
@@ -152,20 +204,24 @@ Local scripts (Python + pyserial):
 
 - `utils/aprs_pc.py <port> msg|beacon|monitor` — send a message/beacon or watch
   decoded packets from a PC.
+- `utils/aprs_test.py <port>` — make a test build send (see above).
 - `utils/k5flash.py <port> f4hwn.bin '*F4HWN <ver>'` — flash over USB.
 - `utils/aprs_hdlc_test.c` — host-side self-test of the encoder, RX decoder and
   position parsers (`cc -o t utils/aprs_hdlc_test.c && ./t`).
+- `utils/aprs_tones_test.c` — the same for the tones: runs
+  `app/aprs_tones.c` against a pretended chip and clock (command in the file).
 
 ## How it works (short version)
 
 TX builds an AX.25 UI frame, software-encodes HDLC (flags, bit stuffing, NRZI,
-FCS), and clocks it out via the BK4819 hardware FSK engine as Bell 202 tones.
+FCS), and sends it by switching the BK4819's tone generator between 1200 and 2200 Hz.
 RX arms the FSK engine on the NRZI flag pattern, captures raw bits, then
 software-decodes and parses. See `CLAUDE.md` for the register-level detail and
 the on-air verification notes.
 
 ## Credits
 
-Bell 202 hardware-FSK approach informed by gvJaime/uv-k5-firmware-aprs; position
+Sending with switched tones as in BD1EEA's LerwinB/uv-k6v3-aprs; hardware-FSK receiving
+informed by gvJaime/uv-k5-firmware-aprs; position
 parsers ported from F4JTV/aprs_decoder; built on the F4HWN / egzumer /
 OneOfEleven / DualTachyon firmware lineage.

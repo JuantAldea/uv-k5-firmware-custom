@@ -40,6 +40,9 @@
 VFO_Info_t    *gTxVfo;
 VFO_Info_t    *gRxVfo;
 VFO_Info_t    *gCurrentVfo;
+#ifdef TX_AMPLIFIER_LATER
+bool           gTxAmplifierLater;
+#endif
 DCS_CodeType_t gCurrentCodeType;
 VfoState_t     VfoState[2];
 
@@ -971,6 +974,9 @@ void RADIO_SetTxParameters(void)
 
     BK4819_PickRXFilterPathBasedOnFrequency(gCurrentVfo->pTX->Frequency);
 
+#ifdef TX_AMPLIFIER_LATER
+    if (!gTxAmplifierLater)
+#endif
     BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
 
     SYSTEM_DelayMs(5);

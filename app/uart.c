@@ -26,6 +26,9 @@
 #ifdef ENABLE_APRS
     #include "app/aprs_minimal.h"
 #endif
+#ifdef ENABLE_APRS_TX_TEST
+    #include "app/aprs_tx_test.h"
+#endif
 #include "board.h"
 #include "bsp/dp32g030/dma.h"
 #include "bsp/dp32g030/gpio.h"
@@ -587,7 +590,8 @@ bool UART_IsCommandAvailable(void)
     return (CRC_Calculate(UART_Command.Buffer, Size) != CRC) ? false : true;
 }
 
-#ifdef ENABLE_APRS
+// These transmit at the normal power, so not from beside a receiver on a table
+#if defined(ENABLE_APRS) && !defined(ENABLE_APRS_TX_TEST)
 // 0x0700: send an APRS message.  Data = dest[10] + text[30] (both NUL-padded).
 typedef struct {
     Header_t Header;
@@ -824,6 +828,28 @@ static void CMD_0A03_Screen(void)
 }
 #endif  // ENABLE_UART_RC
 
+#ifdef ENABLE_APRS_TX_TEST
+// 0x0740: the APRS test screen, answered with 0x0741: see app/aprs_tx_test.h. The
+// reply has a CRC of its own, since this protocol's replies have none and the PC
+// takes the frequency from it.
+static void CMD_APRS_Test(const uint8_t *pBuffer, uint16_t Size)
+{
+    APRS_TestCommand_t Command;
+    struct {
+        Header_t         Header;
+        APRS_TestReply_t Data;
+        uint16_t         Crc, Pad;
+    } Reply = {.Header = {.ID = 0x0741, .Size = sizeof(Reply) - sizeof(Header_t)}};
+
+    if (Size != sizeof(Command))
+        return;
+    memcpy(&Command, pBuffer + sizeof(Header_t), sizeof(Command));
+    APRS_TestCommand(&Command, &Reply.Data);
+    Reply.Crc = CRC_Calculate(&Reply.Data, sizeof(Reply.Data));
+    SendReply(&Reply, sizeof(Reply));
+}
+#endif
+
 void UART_HandleCommand(void)
 {
     switch (UART_Command.Header.ID)
@@ -866,7 +892,7 @@ void UART_HandleCommand(void)
             break;
 #endif
     
-#ifdef ENABLE_APRS
+#if defined(ENABLE_APRS) && !defined(ENABLE_APRS_TX_TEST)
         case 0x0700:
             CMD_APRS_Send(UART_Command.Buffer, false);
             break;
@@ -885,6 +911,12 @@ void UART_HandleCommand(void)
 
         case 0x0708:
             CMD_APRS_TxRaw(UART_Command.Buffer, UART_Command.Header.Size);
+            break;
+#endif
+
+#ifdef ENABLE_APRS_TX_TEST
+        case 0x0740:
+            CMD_APRS_Test(UART_Command.Buffer, UART_Command.Header.Size);
             break;
 #endif
 

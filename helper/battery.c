@@ -17,6 +17,7 @@
 #include <assert.h>
 
 #include "battery.h"
+#include "board.h"
 #include "driver/backlight.h"
 #include "driver/st7565.h"
 #include "functions.h"
@@ -189,6 +190,16 @@ void BATTERY_GetReadings(const bool bDisplayBatteryLevel)
             gUpdateDisplay = true;
 
         lowBatteryCountdown = 0;
+    }
+}
+
+// For screens with a loop of their own: the main loop, which measures the battery every
+// second, stands still meanwhile, and RADIO_PrepareTX() decides by the last measurement.
+void BATTERY_Measure(void)
+{
+    for (unsigned int i = 0; i < ARRAY_SIZE(gBatteryVoltages); i++) {
+        BOARD_ADC_GetBatteryInfo(&gBatteryVoltages[i], &gBatteryCurrent);
+        BATTERY_GetReadings(false);
     }
 }
 

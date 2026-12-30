@@ -150,6 +150,13 @@ extern DCS_CodeType_t gCurrentCodeType;
 
 extern VfoState_t     VfoState[2];
 
+#ifdef ENABLE_APRS_TX_TEST
+    // Set around RADIO_PrepareTX() by a sender that has power levels without the power
+    // amplifier: it stays off, and the sender turns it on itself if its level needs it.
+    #define TX_AMPLIFIER_LATER
+    extern bool       gTxAmplifierLater;
+#endif
+
 bool     RADIO_CheckValidChannel(uint16_t channel, bool checkScanList, uint8_t scanList);
 uint8_t  RADIO_FindNextChannel(uint8_t ChNum, int8_t Direction, bool bCheckScanList, uint8_t RadioNum);
 void     RADIO_InitInfo(VFO_Info_t *pInfo, const uint8_t ChannelSave, const uint32_t Frequency);

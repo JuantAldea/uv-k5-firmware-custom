@@ -38,6 +38,11 @@ void APRS_ResetBeaconTimer(void);
 // Beacon a specific position in micro-degrees (UART 0x0704 / live GPS)
 void APRS_BeaconAt(int32_t lat_udeg, int32_t lon_udeg);
 
+#ifdef ENABLE_APRS_TX_TEST
+#define APRS_TEST_COMMENT_MAX 23u   // " #999 TONES 99 P7 +0.5%"
+uint16_t APRS_SendTestPacket(const char *comment, uint8_t level, uint32_t clock_hz);
+#endif
+
 // Main APRS task (called from app loop)
 void APRS_Task(void);
 void APRS_TxCooldown(void);   // runs even while listening is OFF (TX needs no RX)

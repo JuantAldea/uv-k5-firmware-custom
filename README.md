@@ -73,12 +73,13 @@ S-meter, power levels, scan lists, and so on) still works alongside APRS.
 ## How it works
 
 APRS is generated and decoded entirely in software on the radio, driving the
-BK4819's hardware FSK engine — there is no external modem.
+BK4819 — there is no external modem.
 
 - **TX** — an AX.25 UI frame is built in software with a CRC-16/X.25 FCS,
-  HDLC-encoded (bit stuffing + NRZI), and clocked out by the BK4819's FSK
-  engine configured for Bell 202 1200/2200 Hz tones. No software bit-banging.
-- **RX** — while APRS is on, the FSK engine is armed to hunt for AX.25 flags; a
+  HDLC-encoded (bit stuffing + NRZI), and sent by switching the BK4819's tone
+  generator between 1200 and 2200 Hz at every bit, as Bell 202 wants. (The chip's
+  own FSK engine only has 1200/1800 Hz.)
+- **RX** — while APRS is on, the BK4819's FSK engine is armed to hunt for AX.25 flags; a
   streaming software decoder does NRZI decode, bit destuffing and FCS checking,
   then parses the position and displays it.
 
@@ -163,6 +164,11 @@ Under `utils/`:
   ```bash
   cc -Wall -o /tmp/hdlc_test utils/aprs_hdlc_test.c && /tmp/hdlc_test
   ```
+- **`aprs_test.py`** — makes a radio with an `ENABLE_APRS_TX_TEST=1` build send
+  numbered test packets ([docs/APRS.md](docs/APRS.md)).
+- **`aprs_tones_test.c`** — checks the timing of `app/aprs_tones.c`, which sends the
+  1200/2200 Hz tones ([docs/APRS.md](docs/APRS.md)).
+- **`k5link.py`** — the programming cable, for these scripts.
 
 ## Documentation
 

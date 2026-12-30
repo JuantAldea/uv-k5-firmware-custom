@@ -43,6 +43,9 @@
 #ifdef ENABLE_APRS
     #include "app/aprs_minimal.h"
 #endif
+#ifdef ENABLE_APRS_TX_TEST
+    #include "app/aprs_tx_test.h"
+#endif
 #include "ARMCM0.h"
 #include "audio.h"
 #include "board.h"
@@ -1436,6 +1439,12 @@ void APP_TimeSlice10ms(void)
         __disable_irq();
         UART_HandleCommand();
         __enable_irq();
+#ifdef ENABLE_APRS_TX_TEST
+        if (APRS_TestWantsOpen()) {      // as F + 9 does
+            APP_RunAprsTxTest();
+            gRequestDisplayScreen = DISPLAY_MAIN;
+        }
+#endif
     }
 #endif
 
