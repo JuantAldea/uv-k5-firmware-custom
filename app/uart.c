@@ -29,7 +29,7 @@
 #ifdef ENABLE_APRS_TX_TEST
     #include "app/aprs_tx_test.h"
 #endif
-#ifdef ENABLE_RS41_TX_SERIAL
+#ifdef ENABLE_RS41_PC
     #include "app/rs41_serial.h"
 #endif
 #include "board.h"
@@ -842,11 +842,14 @@ static void CMD_0A03_Screen(void)
 }
 #endif  // ENABLE_UART_RC
 
-#ifdef ENABLE_RS41_TX_SERIAL
+#ifdef ENABLE_RS41_PC
 // 0x0720: half a frame to send. Data = { uint8_t Half; uint8_t Pad; 160 bytes }.
 // 0x0722: PTT and power. Data = { uint8_t On; uint8_t Power }.
-// Both answer with ID + 1: { uint8_t Result; uint8_t Waiting; uint8_t Pad[2] }, see
-// app/rs41_serial.h; Waiting: there is a frame that hasn't gone out yet.
+// 0x0724: the frequency. Data = { uint32_t Frequency }, in 10 Hz, 0 to ask.
+// 0x0726: the screen. Data = { uint8_t Action; uint8_t Pad[3] }: open, close or ask.
+// They answer with ID + 1: { uint8_t Result; uint8_t Waiting; uint8_t Pad[2] }, see
+// app/rs41_serial.h; Waiting: there is a frame that hasn't gone out yet, or for
+// 0x0726, the screen is open. 0x0725 has the frequency after that.
 static void CMD_RS41(const uint8_t *pBuffer, uint16_t ID, uint16_t Size)
 {
     struct {
@@ -869,13 +872,21 @@ static void CMD_RS41(const uint8_t *pBuffer, uint16_t ID, uint16_t Size)
         return;
     }
 
-    if (ID == 0x0722)
-        Reply.Result = RS41_SerialPtt(pData[0], pData[1]);
-    else if (Size == 2u + RS41_SERIAL_HALF)
-        Reply.Result = RS41_SerialHalf(pData[0], pData + 2);
-    else
-        return;
-    Reply.Waiting = RS41_SerialFrame() != NULL;
+    if (ID == 0x0726) {
+        Reply.Result  = RS41_SerialScreen(pData[0]);
+        Reply.Waiting = RS41_SerialIsOpen();
+    }
+#ifdef ENABLE_RS41_TX_PC
+    else {
+        if (ID == 0x0722)
+            Reply.Result = RS41_SerialPtt(pData[0], pData[1]);
+        else if (Size == 2u + RS41_SERIAL_HALF)
+            Reply.Result = RS41_SerialHalf(pData[0], pData + 2);
+        else
+            return;
+        Reply.Waiting = RS41_SerialFrame() != NULL;
+    }
+#endif
     SendReply(&Reply, sizeof(Reply));
 }
 #endif
@@ -980,10 +991,13 @@ void UART_HandleCommand(void)
             break;
 #endif
 
-#ifdef ENABLE_RS41_TX_SERIAL
+#ifdef ENABLE_RS41_PC
+#ifdef ENABLE_RS41_TX_PC
         case 0x0720:
         case 0x0722:
+#endif
         case 0x0724:
+        case 0x0726:
             CMD_RS41(UART_Command.Buffer, UART_Command.Header.ID, UART_Command.Header.Size);
             break;
 #endif

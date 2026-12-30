@@ -1,5 +1,6 @@
 /* Radiosonde Application Module for UV-K5
- * Provides the main application loop for RS41 decoding mode
+ * The RS41 screen (F + 9): receiving (ENABLE_RS41_RX), sending (ENABLE_RS41_TX),
+ * and relaying to APRS (ENABLE_RS41_RELAY)
  */
 
 #ifndef APP_RADIOSONDE_H
@@ -14,25 +15,28 @@ typedef enum {
     SONDE_MODE_DIAGNOSTIC,
     SONDE_MODE_MONITOR,
     SONDE_MODE_QR,
+    SONDE_MODE_SEND,           // the only one there is without ENABLE_RS41_RX
 } SondeMode_t;
 
 
 // Application context
 typedef struct {
     SondeMode_t mode;
-    RS41_Decoder_t decoder;
     uint32_t frequency;        // in 10 Hz
+    uint8_t  step_idx;         // index into SONDE_STEPS
+#ifdef ENABLE_RS41_RX
+    RS41_Decoder_t decoder;
     uint32_t last_frame_s;     // when the last one was decoded, seconds since power-on
     uint16_t syncs;            // times the modem started: frames, and noise
     uint16_t positions;        // frames with a position
     int16_t  last_rssi;        // dBm
-    uint8_t  step_idx;         // index into SONDE_STEPS
     bool     audio_enabled;
     char     history[8];       // what the last seconds brought
     uint8_t  history_ptr;
     char     pending_history;  // this second's
+#endif
 
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
+#ifdef ENABLE_RS41_RELAY
     bool     relay_armed;      // PTT toggles this: auto-relay fixes over APRS
     uint16_t relay_cooldown;   // seconds until the next relay is allowed
 #ifdef ENABLE_RS41_RELAY_TEST

@@ -130,7 +130,8 @@ features as desired).
 
 Flags:
 - `ENABLE_APRS_TX`, `ENABLE_APRS_RX`, `ENABLE_APRS_TX_PC`, `ENABLE_APRS_RX_PC` (default
-  1) — sending, receiving, and a PC doing either: see the README.
+  1) — sending, receiving, and a PC doing either: see the README, which also has the
+  RS41 ones and what fits together.
 - `ENABLE_APRS` (default 1) — `0` leaves out all of it.
 - `ENABLE_APRS_MSG` (default 1, 0 with RS41) — composing messages, and RdMsg.
 - `ENABLE_AMATEUR_BAND_ONLY` (default 1) — restrict the VFO/TX to the Turkish

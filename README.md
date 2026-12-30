@@ -92,7 +92,7 @@ The full register recipe, frame format and decoder details are documented in
 versions may produce a binary that is too large for the 60 KB flash). On
 macOS, `brew install arm-none-eabi-gcc` works.
 
-### APRS: four features, four switches
+### APRS and RS41: nine features, nine switches
 
 | Switch | What it adds | From a PC |
 |---|---|---|
@@ -100,53 +100,66 @@ macOS, `brew install arm-none-eabi-gcc` works.
 | `ENABLE_APRS_RX` | receive APRS: decode, show, acknowledge | |
 | `ENABLE_APRS_TX_PC` | a PC sends APRS packets | `utils/aprs_pc.py` |
 | `ENABLE_APRS_RX_PC` | a PC gets the received packets, parsed | `utils/aprs_pc.py` |
+| `ENABLE_RS41_TX` | send RS41 like a radiosonde, to test receivers | |
+| `ENABLE_RS41_RX` | receive RS41 radiosondes | |
+| `ENABLE_RS41_TX_PC` | a PC sends RS41 frames | `utils/rs41_send.py` |
+| `ENABLE_RS41_RX_PC` | a PC gets the received frames, parsed, and tunes | `utils/rs41_log.py` |
+| `ENABLE_RS41_RELAY` | send the received sondes' positions on as APRS | |
 
 Each is `1` or `0`. One that needs another turns it on, and each `_PC` comes along
 with its feature unless you set it to `0`. `make features ENABLE_...` shows what a
 command line gives, without building it.
 
-A PC gets the received packets parsed, one JSON object a line with `--json`:
+All nine together are 6.5 KB too big for the radio. These fit:
 
-```bash
-python3 utils/aprs_pc.py /dev/ttyUSB0 monitor --json
-```
+| Build | What is in it | Free (gcc 16.2.0) |
+|---|---|---|
+| `make` | all of APRS | 1372 bytes |
+| `make ENABLE_RS41=1` | receive RS41, relay it to APRS, send APRS, PC control of these | 1244 bytes |
+| `make ENABLE_RS41_TX=1` | all of APRS but messages, and send RS41 | 432 bytes |
+| `make ENABLE_APRS=0 ENABLE_RS41_RX=1 ENABLE_RS41_TX=1` | all of RS41, without APRS | 3124 bytes |
 
-### RS41 radiosondes
-
-**`make ENABLE_RS41=1`** adds a receiver for RS41 radiosondes (F + 9, 400 to
-406 MHz) and an APRS relay for their positions. It needs no change to the
-radio. It fits with gcc 16.2.0, with 2.5 KB to spare; 10.3.1 makes larger code
-and hasn't been tried with it since the receiver was rewritten. A current
+So receiving APRS is off by default when RS41 is received, and APRS messages are with
+any RS41. gcc 10.3.1 makes larger code and hasn't been tried with these. A current
 release is at [Arm's GNU Toolchain downloads](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads).
-In it: the side keys tune by 500 Hz, up and down by the step that `*` sets,
-0 to 6 go to 400 to 406 MHz, 7 and 8 change the page, F is the sound, and PTT
-switches the relay on and off.
+
+**The RS41 screen** (F + 9, 400 to 406 MHz) needs no change to the radio. The side
+keys tune by 500 Hz, up and down by the step that `*` sets, and 0 to 6 go to 400 to
+406 MHz. When receiving, 7 and 8 change the page, F is the sound, and PTT switches the
+relay on and off. MENU goes to the page for sending and back, if both are built in, and
+**only on that page does PTT transmit RS41**. While a frame comes in the radio doesn't
+look at its keys, so with a sonde that sends every second, hold a key for a second.
 `ENABLE_RS41_REPAIR=1` (off by default, 1.7 KB) also repairs damaged frames with
-their Reed-Solomon check bytes.
+their Reed-Solomon check bytes; beside the relay it leaves no room for
+`ENABLE_RS41_RX_PC`.
 
-**`make ENABLE_RS41_TX=1`** makes the radio send RS41 instead of relaying, to test
-receivers with. The APRS station is left out to make room. Open that screen, set
-the frequency there or with `--freq` below, and then either
+**Sending RS41**, a frame a second, to test receivers with:
 
-- let a PC do it, over the programming cable: `utils/rs41_send.py` takes the ID,
+- From a PC, over the programming cable: `utils/rs41_send.py` takes the ID,
   position, speed and so on from its options or a CSV file, or whole frames in
-  hex, and keys the radio itself (`--help` tells more):
+  hex, opens the screen and keys the radio itself (`--help` tells more):
 
   ```bash
   python3 utils/rs41_send.py /dev/ttyUSB0 --freq 402.5 --id TEST0001 --lat 45 --lon -93 --alt 1000 --count 30
   ```
 
   The radio stops at the end, on EXIT, and 3 s after it last heard from the PC.
-- or hold PTT: it sends a pretended flight, 12 m/s towards 60 degrees and 5 m/s up
-  (`RS41_TX_ID`, `RS41_TX_LAT`, `RS41_TX_LON` and `RS41_TX_ALT` say whose and from
-  where).
+- By hand: hold PTT on the page for sending. It sends a pretended flight, 12 m/s
+  towards 60 degrees and 5 m/s up (`RS41_TX_ID`, `RS41_TX_LAT`, `RS41_TX_LON` and
+  `RS41_TX_ALT` say whose and from where).
 
-Both send a frame a second. The power is for radios side by side on a table, far
-below the lowest normal level: 1, the least that was received, to 3. Up and down
-change it while sending, or `--power`; `--power-sweep` tries all three, for the
-receiver to show which suits. `RS41_TX_POWER` is what it starts with.
-400 to 406 MHz is the weather sondes' band: transmit only where you are
-authorized to.
+The power is for radios side by side on a table, far below the lowest normal level:
+1, the least that was received, to 3. Up and down change it while sending, or
+`--power`; `--power-sweep` tries all three, for the receiver to show which suits.
+`RS41_TX_POWER` is what it starts with. 400 to 406 MHz is the weather sondes' band:
+transmit only where you are authorized to.
+
+**What a PC gets**, one JSON object a line with `--json`:
+
+```bash
+python3 utils/rs41_log.py /dev/ttyUSB0 --open --freq 402.5 --json     # RS41
+python3 utils/aprs_pc.py /dev/ttyUSB0 monitor --json                  # APRS
+```
 
 ```bash
 make                     # APRS edition — this is the default build
@@ -162,6 +175,7 @@ Key flags:
 | Flag | Default | Meaning |
 |---|---|---|
 | `ENABLE_APRS` | `1` | `0` leaves out all of APRS. |
+| `ENABLE_RS41` | `0` | `1` is `ENABLE_RS41_RX=1 ENABLE_RS41_RELAY=1`. |
 | `ENABLE_AMATEUR_BAND_ONLY` | `1` | Restrict VFO/TX to amateur allocations. Set `=0` to remove. |
 
 Output files: `f4hwn` (ELF), `f4hwn.bin` (raw — this is what the flasher
@@ -225,8 +239,10 @@ Under `utils/`:
   numbered test packets ([docs/APRS.md](docs/APRS.md)).
 - **`aprs_tones_test.c`** — checks the timing of `app/aprs_tones.c`, which sends the
   1200/2200 Hz tones ([docs/APRS.md](docs/APRS.md)).
-- **`rs41_log.py`** — shows and saves the serial log of a build with
-  `ENABLE_RS41_LOG=1` (signal figures, raw and decoded RS41 frames).
+- **`rs41_log.py`** — what a build with `ENABLE_RS41_RX_PC=1` receives: signal
+  figures, raw and decoded RS41 frames, shown and saved, or parsed with `--json`. It
+  also opens, tunes and closes the RS41 screen.
+- **`rs41_send.py`** — makes a build with `ENABLE_RS41_TX_PC=1` send RS41 frames.
 - **`k5link.py`** — the cable and the packet parser that these share.
 - **`rs41_test.c`** — unlike the above, links `app/rs41.c` itself (it has no
   MCU dependencies) rather than copying it. Builds a byte-correct RS41 test

@@ -6,10 +6,11 @@
     rs41_send.py /dev/ttyUSB0 --hex frames.txt          whole frames, 640 hex digits a line
     rs41_send.py /dev/ttyUSB0 --own-flight              the radio's own pretended flight
 
-On the radio, open the Sonde screen (F + 9). It sends on the frequency shown there;
---freq 402.5 sets it from here, in MHz, and it stays set. The radio transmits at once, a frame a second, and stops at the end,
-on Ctrl-C, on EXIT on the radio, or 3 s after it last heard from here. With --ptt
-it only sends while PTT is held on the radio.
+It opens the Sonde screen (F + 9) itself if the radio is on its main screen, and
+sends on the frequency shown there; --freq 402.5 sets it from here, in MHz, and it
+stays set. The radio transmits at once, a frame a second, and stops at the end, on
+Ctrl-C, on EXIT on the radio, or 3 s after it last heard from here. With --ptt it
+only sends while PTT is held on the radio, on the screen's send page (MENU).
 
 A CSV starts with a line of column names, any of: id, number, lat, lon, alt, speed,
 course, climb, sats, battery, week, tow, ground, damage, power. What a row leaves out stays as it
@@ -239,6 +240,16 @@ class Radio(Cable):
             self.lost += 1
         return None
 
+    def open_screen(self):
+        """Opens the Sonde screen. Nothing happens if it is open, or the image is too old for this."""
+        for _ in range(20):
+            r = self.ask(0x0726, bytes([1, 0, 0, 0]))
+            if r is None or r[5]:
+                return
+            if r[4] == BUSY:
+                sys.exit("The radio is busy: leave its menu or scan first, so that it shows its main screen")
+            time.sleep(0.1)
+
     def ptt(self, on, power=None):
         """on: 0, 1, or 2 = only set the power"""
         return self.command(0x0722, bytes([on, 0xFF if power is None else int(power)]))
@@ -285,6 +296,8 @@ def complain(result):
 
 def send(args):
     radio = Radio(args.port)
+    if radio.ptt(0)[0] == CLOSED:
+        radio.open_screen()
     complain(radio.ptt(0)[0])                       # nothing left over from before
     if args.freq is not None:
         print(f"The radio is on {radio.tune(args.freq):.4f} MHz", flush=True)

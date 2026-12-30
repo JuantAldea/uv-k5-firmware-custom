@@ -1,4 +1,5 @@
-/* Radiosonde app for the UV-K5: receives RS41 telemetry on its own screen (F + 9)
+/* Radiosonde app for the UV-K5: receives and sends RS41 telemetry on its own screen
+ * (F + 9). Each only if it is built in: ENABLE_RS41_RX and ENABLE_RS41_TX.
  *
  * The BK4819's own FSK modem does the receiving, so no change to the radio is
  * needed. Its manual only goes up to 2400 baud, but with the settings in
@@ -12,11 +13,9 @@
 #include "radiosonde.h"
 #include "rs41.h"
 #include "rs41_log.h"
-#ifdef ENABLE_RS41_TX_SERIAL
 #include "rs41_serial.h"
 #include "uart.h"
-#endif
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
+#ifdef ENABLE_APRS
 // Must come before driver/bk4819.h: both define APRS_MAX_PACKET_SIZE, and
 // only bk4819.h's #define is guarded against a prior definition.
 #include "aprs_minimal.h"
@@ -31,6 +30,7 @@
 #include "../driver/keyboard.h"
 #include "../driver/st7565.h"
 #include "../driver/system.h"
+#include "../driver/uart.h"
 #include "../external/printf/printf.h"
 #include "../frequencies.h"
 #include "../functions.h"
@@ -47,6 +47,16 @@ extern void miniqr_encode(const char *text, uint8_t qrcode[25][25]);
 #endif
 
 extern volatile uint32_t gGlobalSysTickCounter;  // scheduler.c, 10 ms
+
+// Sending on PTT. The transmit test has its own way.
+#if defined(ENABLE_RS41_TX) && !defined(ENABLE_RS41_TX_TEST)
+#define SONDE_SENDS
+#endif
+
+// Commands on the cable are the main loop's job, which doesn't run meanwhile
+#if defined(ENABLE_RS41_PC) || defined(ENABLE_APRS_TX_PC) || defined(ENABLE_APRS_RX_PC)
+#define SONDE_POLLS_SERIAL
+#endif
 
 // Frequencies are in 10 Hz
 #define SONDE_FREQ_START   40000000u   // 400 MHz
@@ -81,6 +91,7 @@ static const uint32_t SONDE_STEPS[] = { 100000, 10000, 1000, 100 };
 
 SondeApp_t gSondeApp;
 
+#ifdef ENABLE_RS41_RX
 static uint8_t gCapture[CAPTURE_BYTES];
 
 static uint32_t Sonde_Seconds(void) { return gGlobalSysTickCounter / 100u; }
@@ -179,6 +190,19 @@ static uint16_t Sonde_Capture(uint16_t flags)
         flags = Sonde_Interrupts();
     }
 }
+#else
+static void Sonde_SetupReceiver(uint32_t freq) { gSondeApp.frequency = freq; }
+#endif // ENABLE_RS41_RX
+
+#ifdef ENABLE_APRS_TX
+// An APRS packet may have gone out, the relay's or one that a PC asked for: that
+// used another frequency.
+static void Sonde_AfterAprs(void)
+{
+    if (APRS_TookRadio())
+        Sonde_SetupReceiver(gSondeApp.frequency);
+}
+#endif
 
 static void Sonde_SaveFrequency(void)
 {
@@ -196,6 +220,7 @@ static void Sonde_SaveFrequency(void)
 // Display
 // ============================================================
 
+#ifdef ENABLE_RS41_RX
 static void Sonde_DrawPixel(int x, int y) {
     if (x < 0 || x >= 128 || y < 0 || y >= 64) return;
 
@@ -204,11 +229,12 @@ static void Sonde_DrawPixel(int x, int y) {
     else
         gFrameBuffer[y / 8 - 1][x] |= 1 << (y % 8);      // lines 1 to 7
 }
+#endif
 
 static void Sonde_DrawStatusBar(void)
 {
     const char *title = "SONDE";
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
+#ifdef ENABLE_RS41_RELAY
     if (gSondeApp.relay_armed)
         title = "SONDE*";                 // PTT toggles it
 #ifdef ENABLE_RS41_RELAY_TEST
@@ -223,6 +249,7 @@ static void Sonde_DrawStatusBar(void)
         title = "LOWBAT";                 // blinks
     UI_PrintStringSmallBufferNormal(title, gStatusLine);
 
+#ifdef ENABLE_RS41_RX
     // The last 8 seconds: | a position, - only an ID, . nothing. Offset 42, not
     // 36: this font puts its first glyph a pixel in, and "SONDE*" ends there.
     char hstr[9];
@@ -238,10 +265,32 @@ static void Sonde_DrawStatusBar(void)
     for (int i = 0; i < len; i++)
         for (int j = 1; j < 5; j++)
             Sonde_DrawPixel(100 + i, j);
+#endif
 }
 
 static void Sonde_Line(uint8_t n, const char *s) { GUI_DisplaySmallest(s, 0, n * 8u, false, true); }
 
+#ifdef SONDE_SENDS
+static uint8_t sonde_power = RS41_TX_POWER;
+
+static void Sonde_DrawSend(void)
+{
+    char str[40];
+
+    Sonde_Line(1, "HOLD PTT TO SEND RS41");
+    sprintf(str, "ID: %s  POWER %u OF 3", RS41_TX_ID, sonde_power);
+    Sonde_Line(2, str);
+    Sonde_Line(3, "UP DOWN WHILE SENDING: POWER");
+    Sonde_Line(5, "SIDE KEYS: 500 HZ UP, DOWN");
+#ifdef ENABLE_RS41_RX
+    Sonde_Line(6, "* STEP  MENU RECEIVE");
+#else
+    Sonde_Line(6, "* STEP");
+#endif
+}
+#endif
+
+#ifdef ENABLE_RS41_RX
 static void Sonde_DrawDiagnostic(void)
 {
     char str[40];
@@ -256,8 +305,12 @@ static void Sonde_DrawDiagnostic(void)
     sprintf(str, "REPAIRED %u", gSondeApp.decoder.frames_repaired);
     Sonde_Line(4, str);
 #endif
+#ifdef SONDE_SENDS
+    Sonde_Line(5, "SIDE KEYS 500 HZ  MENU SEND");
+#else
     Sonde_Line(5, "SIDE KEYS: 500 HZ UP, DOWN");
-#ifdef ENABLE_RS41_TX
+#endif
+#ifdef ENABLE_RS41_TX_TEST
     Sonde_Line(6, "* STEP F SOUND 7 8 PAGES PTT TX");
 #else
     Sonde_Line(6, "* STEP  F SOUND  7 8 PAGES");
@@ -302,6 +355,7 @@ static void Sonde_DrawData(const RS41_Data_t *d)
             d->batt_mv / 1000, d->batt_mv % 1000 / 100);
     Sonde_Line(6, str);
 }
+#endif // ENABLE_RS41_RX
 
 #ifdef ENABLE_RS41_QR
 static void Sonde_DrawQRCode(const RS41_Data_t *d) {
@@ -364,26 +418,38 @@ static void Sonde_Render(void)
 
     Sonde_DrawStatusBar();
 
-    const RS41_Data_t *d = &gSondeApp.decoder.data;
-
 #ifdef ENABLE_RS41_QR
     if (gSondeApp.mode == SONDE_MODE_QR) {
-        Sonde_DrawQRCode(d);
+        Sonde_DrawQRCode(&gSondeApp.decoder.data);
     } else
 #endif
     {
         sprintf(str, "FREQ:%u.%04u  STEP %s", (unsigned)(gSondeApp.frequency / 100000u),
                 (unsigned)(gSondeApp.frequency % 100000u / 10u), steps[gSondeApp.step_idx]);
         Sonde_Line(0, str);
+#ifdef SONDE_SENDS
+        if (gSondeApp.mode == SONDE_MODE_SEND)
+            Sonde_DrawSend();
+#endif
+#ifdef ENABLE_RS41_RX
         if (gSondeApp.mode == SONDE_MODE_DIAGNOSTIC)
             Sonde_DrawDiagnostic();
-        else
-            Sonde_DrawData(d);
+        else if (gSondeApp.mode == SONDE_MODE_MONITOR)
+            Sonde_DrawData(&gSondeApp.decoder.data);
+#endif
     }
 
     ST7565_BlitStatusLine();
     ST7565_BlitFullScreen();
 }
+
+#ifdef SONDE_POLLS_SERIAL
+static void Sonde_PollSerial(void)
+{
+    if (UART_IsCommandAvailable())
+        UART_HandleCommand();
+}
+#endif
 
 #ifdef ENABLE_RS41_TX
 // ============================================================
@@ -402,7 +468,9 @@ static VFO_Info_t sonde_saved_vfo;
 // but without bias. How strong each is: see RS41_TX_POWER in the Makefile.
 #define TX_POWER_MAX    3u
 
+#ifdef ENABLE_RS41_TX_TEST
 static uint8_t sonde_power = RS41_TX_POWER;
+#endif
 
 static void Sonde_SetPower(uint8_t level)
 {
@@ -467,15 +535,9 @@ static void Sonde_TxWaitForKeys(void)
     SYSTEM_DelayMs(50);
 }
 
-#ifdef ENABLE_RS41_TX_SERIAL
+#ifdef SONDE_SENDS
 #define TX_LEAD_10MS    40u         // plain carrier before the first frame: receivers want it settled
 #define TX_SECONDS_MAX  180u        // of one press on the radio
-
-static void Sonde_PollSerial(void)
-{
-    if (UART_IsCommandAvailable())
-        UART_HandleCommand();
-}
 
 // Data on the programming cable may reach the PTT line, so it has to be down all
 // the time: a byte holds it for 0.25 ms at most.
@@ -547,7 +609,9 @@ static void Sonde_Transmit(void)
 
             bool stop = false;
             while (!stop && (int32_t)(gGlobalSysTickCounter - flight_start - second * 100u) < 0) {
+#ifdef SONDE_POLLS_SERIAL
                 Sonde_PollSerial();
+#endif
                 // Never the flight after the PC's frames: they'd be taken for one sonde's
                 stop = (!Sonde_PttDown() && !RS41_SerialKeyed()) || (fed && !RS41_SerialFed());
                 const uint8_t power = RS41_SerialTakePower();
@@ -620,8 +684,10 @@ static void Sonde_Transmit(void)
     Sonde_TxEnd(keyed);
     if (refused) {
         RS41_SerialStop();
-#ifdef ENABLE_RS41_LOG
-        RS41_Log("REFUSED %s", line);
+#ifdef ENABLE_RS41_TX_PC
+        UART_Send("REFUSED ", 8);           // rs41_send.py looks for this
+        UART_Send(line, strlen(line));
+        UART_Send("\r\n", 2);
 #endif
         Sonde_TxShow(keyed ? "TX STOPPED" : "TX REFUSED", line, "");
         SYSTEM_DelayMs(3000);
@@ -714,7 +780,6 @@ static void Sonde_TxTest(void)
     if (!keyed)
         Sonde_TxShow("TX REFUSED", "BATTERY, TX OR F LOCK, NOT FM", "");
     Sonde_TxEnd(keyed);
-    RS41_Init(&gSondeApp.decoder);
     SYSTEM_DelayMs(1500);
     Sonde_TxWaitForKeys();
 }
@@ -727,13 +792,15 @@ static void Sonde_TxTest(void)
 // Another frequency, so probably another sonde
 static void Sonde_Tune(uint32_t freq)
 {
+#ifdef ENABLE_RS41_RX
     RS41_Init(&gSondeApp.decoder);
     gSondeApp.syncs = gSondeApp.positions = 0;
     gSondeApp.last_frame_s = NEVER;
+#endif
     Sonde_SetupReceiver(freq);
 }
 
-#ifdef ENABLE_RS41_TX_SERIAL
+#ifdef ENABLE_RS41_PC
 bool APP_RadiosondeTune(uint32_t freq)
 {
     if (freq < SONDE_FREQ_START || freq > SONDE_FREQ_END)
@@ -788,6 +855,13 @@ static bool Sonde_HandleKey(KEY_Code_t key)
             Sonde_Tune(SONDE_FREQ_START + (key - KEY_0) * 100000u);  // 400 to 406 MHz
             break;
 
+#if defined(SONDE_SENDS) && defined(ENABLE_RS41_RX)
+        case KEY_MENU:
+            gSondeApp.mode = (gSondeApp.mode == SONDE_MODE_SEND) ? SONDE_MODE_DIAGNOSTIC : SONDE_MODE_SEND;
+            break;
+#endif
+
+#ifdef ENABLE_RS41_RX
         case KEY_7:
             gSondeApp.mode = SONDE_MODE_DIAGNOSTIC;
             break;
@@ -800,7 +874,7 @@ static bool Sonde_HandleKey(KEY_Code_t key)
         case KEY_9:
             gSondeApp.mode = SONDE_MODE_QR;
             break;
-#elif defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY) && defined(ENABLE_RS41_RELAY_TEST)
+#elif defined(ENABLE_RS41_RELAY_TEST)
         case KEY_9:
             // Dev/test aid - see the ENABLE_RS41_RELAY_TEST comment in the
             // Makefile. Deliberate one-shot action: fires immediately like
@@ -809,7 +883,7 @@ static bool Sonde_HandleKey(KEY_Code_t key)
             if (gSondeApp.relay_cooldown == 0 && APRS_Configured()) {
                 APRS_BeaconItem("TEST0001", 45000000, -93000000, 1000000);  // 45 N 93 W 10000 m
                 gSondeApp.relay_cooldown = RELAY_S;
-                Sonde_SetupReceiver(gSondeApp.frequency);
+                Sonde_AfterAprs();
             }
             break;
 #endif
@@ -822,6 +896,7 @@ static bool Sonde_HandleKey(KEY_Code_t key)
             else
                 AUDIO_AudioPathOff();
             break;
+#endif // ENABLE_RS41_RX
 
         default:
             break;
@@ -834,6 +909,7 @@ static bool Sonde_HandleKey(KEY_Code_t key)
 // Main loop: takes over from the main one, like APP_RunSpectrum()
 // ============================================================
 
+#ifdef ENABLE_RS41_RX
 // A capture is in gCapture.
 static void Sonde_Decode(uint16_t bytes)
 {
@@ -875,7 +951,7 @@ static void Sonde_Decode(uint16_t bytes)
     }
     Sonde_SaveFrequency();
 
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
+#ifdef ENABLE_RS41_RELAY
     // Relay the fix over APRS: armed (PTT), a position in this very frame, and
     // no more than one every 30 s: a sonde sends one a second, which is far too
     // much for a shared channel.
@@ -888,8 +964,7 @@ static void Sonde_Decode(uint16_t bytes)
         gSondeApp.relay_wait = RS41_RELAY_TEST_WAIT;
 #else
         APRS_BeaconItem(d->sonde_id, d->lat_1e6, d->lon_1e6, d->alt_cm);
-        // That used another frequency.
-        Sonde_SetupReceiver(gSondeApp.frequency);
+        Sonde_AfterAprs();
 #endif
     }
 #endif
@@ -901,14 +976,14 @@ static void Sonde_EverySecond(void)
     gSondeApp.history_ptr     = (gSondeApp.history_ptr + 1u) & 7u;
     gSondeApp.pending_history = '.';
 
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
+#ifdef ENABLE_RS41_RELAY
     if (gSondeApp.relay_cooldown > 0)
         gSondeApp.relay_cooldown--;
 #ifdef ENABLE_RS41_RELAY_TEST
     if (gSondeApp.relay_wait > 0 && --gSondeApp.relay_wait == 0) {
         const RS41_Data_t *d = &gSondeApp.relay_fix;
         APRS_BeaconItem(d->sonde_id, d->lat_1e6, d->lon_1e6, d->alt_cm);
-        Sonde_SetupReceiver(gSondeApp.frequency);
+        Sonde_AfterAprs();
     }
 #endif
 #endif
@@ -924,16 +999,21 @@ static void Sonde_EverySecond(void)
              (unsigned long)gSondeApp.decoder.frames_crc_ok, gSondeApp.positions);
 #endif
 }
+#endif // ENABLE_RS41_RX
 
 void APP_RunRadiosonde(void)
 {
     memset(&gSondeApp, 0, sizeof(gSondeApp));
-    gSondeApp.mode            = SONDE_MODE_DIAGNOSTIC;
     gSondeApp.frequency       = SONDE_FREQ_DEFAULT;
     gSondeApp.step_idx        = 1;         // 100 kHz
+#ifdef ENABLE_RS41_RX
+    gSondeApp.mode            = SONDE_MODE_DIAGNOSTIC;
     gSondeApp.pending_history = '.';
     gSondeApp.last_frame_s    = NEVER;
     memset(gSondeApp.history, ' ', sizeof(gSondeApp.history));
+#else
+    gSondeApp.mode            = SONDE_MODE_SEND;
+#endif
 
     uint32_t saved;
     EEPROM_ReadBuffer(SONDE_EEPROM, &saved, sizeof(saved));
@@ -947,20 +1027,21 @@ void APP_RunRadiosonde(void)
     // The main screen usually leaves it on, and this is loud noise
     AUDIO_AudioPathOff();
     Sonde_SetupReceiver(gSondeApp.frequency);
-#ifdef ENABLE_RS41_TX_SERIAL
     RS41_SerialOpen(true);
-#endif
 
     KEY_Code_t last_key    = KEY_9;        // still down from F + 9
     uint32_t   last_poll   = gGlobalSysTickCounter;
     uint32_t   last_draw   = last_poll - 50u;
     uint32_t   battery_due = last_poll + SONDE_BATTERY_S * 100u;
+#ifdef ENABLE_RS41_RX
     uint32_t   last_second = Sonde_Seconds();
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
+#endif
+#ifdef ENABLE_RS41_RELAY
     bool       ptt_was_down = true;
 #endif
 
-    while (true) {
+    while (!RS41_SerialWantsClose()) {
+#ifdef ENABLE_RS41_RX
         const uint16_t flags = Sonde_Interrupts();
         if (flags & BK4819_REG_02_FSK_RX_SYNC) {
             gSondeApp.syncs++;
@@ -969,18 +1050,29 @@ void APP_RunRadiosonde(void)
         } else if (flags & BK4819_REG_02_FSK_RX_FINISHED) {
             Sonde_Arm();
         }
+#else
+        SYSTEM_DelayMs(1);
+#endif
 
         if (gGlobalSysTickCounter - last_poll >= 3u) {
             last_poll = gGlobalSysTickCounter;
+#ifdef ENABLE_RS41_RX
             gSondeApp.last_rssi = BK4819_GetRSSI_dBm();
+#endif
 
-#if defined(ENABLE_APRS) && defined(ENABLE_RS41_RELAY)
-            APRS_TxCooldown();   // without this the relay only ever sends once
+#ifdef SONDE_POLLS_SERIAL
+            Sonde_PollSerial();
+#endif
+#ifdef ENABLE_APRS_TX
+            APRS_TxCooldown();   // without this only one packet ever goes out
+            Sonde_AfterAprs();
+#endif
 
+#ifdef ENABLE_RS41_RELAY
             // PTT isn't in KEY_Code_t here (KEYBOARD_Poll never returns KEY_PTT).
-            // It arms and disarms the relay; it doesn't transmit.
+            // It arms and disarms the relay; it only transmits on the send page.
             const bool ptt_down = !GPIO_CheckBit(&GPIOC->DATA, GPIOC_PIN_PTT);
-            if (ptt_down && !ptt_was_down) {
+            if (ptt_down && !ptt_was_down && gSondeApp.mode != SONDE_MODE_SEND) {
                 gSondeApp.relay_armed = !gSondeApp.relay_armed;
 #ifdef ENABLE_RS41_RELAY_TEST
                 if (gSondeApp.relay_wait > 0)
@@ -991,21 +1083,18 @@ void APP_RunRadiosonde(void)
             }
             ptt_was_down = ptt_down;
 #endif
-#ifdef ENABLE_RS41_TX
-#ifdef ENABLE_RS41_TX_SERIAL
-            Sonde_PollSerial();
-            if (RS41_SerialKeyed() || Sonde_PttPressed()) {
+#ifdef SONDE_SENDS
+            if (RS41_SerialKeyed() || (gSondeApp.mode == SONDE_MODE_SEND && Sonde_PttPressed())) {
                 RS41_SerialSending(true);
                 Sonde_Transmit();
                 RS41_SerialSending(false);
             }
-#else
+#elif defined(ENABLE_RS41_TX)
             if (Sonde_PttDown()) {
                 SYSTEM_DelayMs(20);
                 if (Sonde_PttDown())
                     Sonde_TxTest();
             }
-#endif
 #endif
 
             const KEY_Code_t key = KEYBOARD_Poll();
@@ -1019,10 +1108,12 @@ void APP_RunRadiosonde(void)
             }
         }
 
+#ifdef ENABLE_RS41_RX
         if (Sonde_Seconds() != last_second) {
             last_second = Sonde_Seconds();
             Sonde_EverySecond();
         }
+#endif
 
         // Not while a frame comes in: Sonde_Capture() has taken all of it by now
         if ((int32_t)(gGlobalSysTickCounter - battery_due) >= 0) {
@@ -1039,9 +1130,7 @@ void APP_RunRadiosonde(void)
         }
     }
 
-#ifdef ENABLE_RS41_TX_SERIAL
     RS41_SerialOpen(false);
-#endif
     Sonde_SaveFrequency();
 
     AUDIO_AudioPathOff();

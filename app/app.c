@@ -46,6 +46,10 @@
 #ifdef ENABLE_APRS_TX_TEST
     #include "app/aprs_tx_test.h"
 #endif
+#ifdef ENABLE_RS41_PC
+    #include "app/radiosonde.h"
+    #include "app/rs41_serial.h"
+#endif
 #include "ARMCM0.h"
 #include "audio.h"
 #include "board.h"
@@ -1442,6 +1446,12 @@ void APP_TimeSlice10ms(void)
 #ifdef ENABLE_APRS_TX_TEST
         if (APRS_TestWantsOpen()) {      // as F + 9 does
             APP_RunAprsTxTest();
+            gRequestDisplayScreen = DISPLAY_MAIN;
+        }
+#endif
+#ifdef ENABLE_RS41_PC
+        if (RS41_SerialWantsOpen()) {      // as F + 9 does
+            APP_RunRadiosonde();
             gRequestDisplayScreen = DISPLAY_MAIN;
         }
 #endif

@@ -1,20 +1,52 @@
-#include "rs41_serial.h"
-#include "radiosonde.h"
-
 #include <stddef.h>
 #include <string.h>
+
+#include "rs41_serial.h"
+#include "chFrScanner.h"
+#include "radiosonde.h"
+#include "../functions.h"
+#include "../misc.h"
+#include "../ui/ui.h"
 
 extern volatile uint32_t gGlobalSysTickCounter;  // scheduler.c, 10 ms
 
 #define ALIVE_10MS  300u
 
+static bool want_open;
+
 static struct {
-    bool     open, stopped, sending;
+    bool     open, want_close;
+#ifdef ENABLE_RS41_TX_PC
+    bool     stopped, sending;
     bool     ptt, fed, first, waiting;
     uint8_t  power;
     uint32_t last;
     uint8_t  frame[RS41_SERIAL_HALF * 2u];
+#endif
 } pc;
+
+uint8_t RS41_SerialScreen(uint8_t action)
+{
+    if (action == RS41_SCREEN_CLOSE && pc.open)
+        pc.want_close = true;
+    if (action == RS41_SCREEN_OPEN && !pc.open) {
+        want_open = gScreenToDisplay == DISPLAY_MAIN && gScanStateDir == SCAN_OFF && gCurrentFunction != FUNCTION_TRANSMIT;
+        return want_open ? RS41_SERIAL_OK : RS41_SERIAL_BUSY;
+    }
+    return RS41_SERIAL_OK;
+}
+
+bool RS41_SerialIsOpen(void)     { return pc.open; }
+bool RS41_SerialWantsClose(void) { return pc.want_close; }
+
+bool RS41_SerialWantsOpen(void)
+{
+    const bool wanted = want_open;
+    want_open = false;
+    return wanted;
+}
+
+#ifdef ENABLE_RS41_TX_PC
 
 static bool Alive(void) { return gGlobalSysTickCounter - pc.last < ALIVE_10MS; }
 
@@ -64,6 +96,8 @@ uint8_t RS41_SerialPtt(uint8_t on, uint8_t power)
     return RS41_SERIAL_OK;
 }
 
+#endif // ENABLE_RS41_TX_PC
+
 uint8_t RS41_SerialTune(uint32_t *freq)
 {
     const uint32_t wanted = *freq;
@@ -72,25 +106,33 @@ uint8_t RS41_SerialTune(uint32_t *freq)
     *freq = 0;
     if (!pc.open)
         return RS41_SERIAL_CLOSED;
+#ifdef ENABLE_RS41_TX_PC
     Command();
+#endif
     if (wanted != 0) {
+#ifdef ENABLE_RS41_TX_PC
         if (pc.sending)
             result = RS41_SERIAL_BUSY;
-        else if (!APP_RadiosondeTune(wanted))
+        else
+#endif
+        if (!APP_RadiosondeTune(wanted))
             result = RS41_SERIAL_RANGE;
     }
     *freq = APP_RadiosondeFrequency();
     return result;
 }
 
-void RS41_SerialSending(bool sending) { pc.sending = sending; }
-
 void RS41_SerialOpen(bool open)
 {
     memset(&pc, 0, sizeof(pc));
     pc.open  = open;
+#ifdef ENABLE_RS41_TX_PC
     pc.power = RS41_SERIAL_SAME_POWER;
+#endif
 }
+
+#ifdef ENABLE_RS41_TX_PC
+void RS41_SerialSending(bool sending) { pc.sending = sending; }
 
 uint8_t RS41_SerialTakePower(void)
 {
@@ -109,3 +151,4 @@ bool RS41_SerialKeyed(void) { return pc.ptt && Alive(); }
 bool RS41_SerialFed(void)   { return pc.fed && Alive(); }
 const uint8_t *RS41_SerialFrame(void) { return (pc.waiting && Alive()) ? pc.frame : NULL; }
 void RS41_SerialSent(void)  { pc.waiting = false; }
+#endif // ENABLE_RS41_TX_PC
